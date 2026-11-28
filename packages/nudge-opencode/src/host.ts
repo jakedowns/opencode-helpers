@@ -7,9 +7,11 @@
 
 import {
   createNudgeAdapter,
+  defaultNudgeStatePath,
 } from "./adapter.js";
 import { readNudgeConfig, resolveNudgeConfigPaths } from "./config.js";
 import { createNudgeTool } from "./tool.js";
+import { logNudge } from "./log.js";
 import type { NudgeAdapter } from "./contract.js";
 
 export interface NudgePluginContext {
@@ -52,6 +54,8 @@ export interface AttachNudgeOptions {
 
 export interface AttachedNudge {
   adapter: NudgeAdapter;
+  /** The shared state file this host owns. */
+  statePath: string;
   configFiles: string[];
   configErrors: string[];
   onTick(callback: (now: number) => void): () => void;
@@ -60,16 +64,66 @@ export interface AttachedNudge {
   dispose(): Promise<void>;
 }
 
+/**
+ * Hosts are process-wide: the progress plugin and the standalone nudge plugin
+ * both call `attachNudge` for the same state file, and must share one adapter,
+ * one tool registration, and one set of hooks. Keying the registry globally
+ * also survives two copies of this module being loaded by different plugins.
+ */
+const HOST_REGISTRY = Symbol.for("@jakedowns/opencode-nudge/hosts");
+const RESOLVED_HOSTS = Symbol.for("@jakedowns/opencode-nudge/resolved-hosts");
+
+function hostRegistry(): Map<string, Promise<AttachedNudge>> {
+  const globals = globalThis as Record<PropertyKey, unknown>;
+  return (globals[HOST_REGISTRY] ??= new Map()) as Map<string, Promise<AttachedNudge>>;
+}
+
+function resolvedHosts(): Map<string, AttachedNudge> {
+  const globals = globalThis as Record<PropertyKey, unknown>;
+  return (globals[RESOLVED_HOSTS] ??= new Map()) as Map<string, AttachedNudge>;
+}
+
+/** The attached host for a state file, once it has finished attaching. */
+export function attachedNudge(statePath?: string): AttachedNudge | undefined {
+  return resolvedHosts().get(statePath ?? defaultNudgeStatePath());
+}
+
 export async function attachNudge(
   ctx: NudgePluginContext,
   options: AttachNudgeOptions = {}
 ): Promise<AttachedNudge> {
+  const key = options.statePath ?? defaultNudgeStatePath();
+  const registry = hostRegistry();
+  const existing = registry.get(key);
+  if (existing) return existing;
+  const created = attachNudgeIsolated(ctx, options);
+  registry.set(key, created);
+  try {
+    const host = await created;
+    resolvedHosts().set(key, host);
+    return host;
+  } catch (error) {
+    registry.delete(key);
+    throw error;
+  }
+}
+
+async function attachNudgeIsolated(
+  ctx: NudgePluginContext,
+  options: AttachNudgeOptions = {}
+): Promise<AttachedNudge> {
+  const statePath = options.statePath ?? defaultNudgeStatePath();
   const loaded = readNudgeConfig(
     resolveNudgeConfigPaths({ directory: ctx.location?.directory })
   );
   const defaults = loaded.config.defaults ?? {};
   const standingKey = options.standingKey ?? "nudge";
-  const log = options.log ?? ((event) => console.log("[nudge]", JSON.stringify(event)));
+  // The shared audit log is always written so the nudge panel works no matter
+  // which plugin attached the host first.
+  const log = (event: Record<string, unknown>) => {
+    logNudge(event);
+    options.log?.(event);
+  };
 
   const adapter = createNudgeAdapter(
     {
@@ -87,7 +141,7 @@ export async function attachNudge(
     {
       producer: "host",
       standingKey,
-      statePath: options.statePath,
+      statePath,
       gapMs: options.gapMs ?? defaults.gapMs,
       graceMs: options.graceMs ?? defaults.graceMs,
       capPerSession: options.capPerSession ?? defaults.capPerSession,
@@ -157,6 +211,7 @@ export async function attachNudge(
 
   return {
     adapter,
+    statePath,
     configFiles: loaded.files,
     configErrors: loaded.errors,
     onTick(callback) {

@@ -11,6 +11,7 @@ const ROOT = path.join(__dirname, '..');
 const ESBUILD =
   process.env.ESBUILD_BIN || require.resolve('esbuild/bin/esbuild');
 const OUT = path.join(os.tmpdir(), `progress-nudge-host-test-${process.pid}`);
+process.env.NUDGE_LOG = path.join(OUT, 'events.log');
 fs.mkdirSync(OUT, { recursive: true });
 execFileSync(
   ESBUILD,
@@ -20,6 +21,8 @@ execFileSync(
     '--format=cjs',
     '--platform=node',
     `--alias:@jakedowns/opencode-nudge-core=${path.join(ROOT, '..', 'nudge-core', 'src', 'index.ts')}`,
+    `--alias:@opencode/plugin/rpc=${path.join(ROOT, 'test', 'stub-opencode-rpc.cjs')}`,
+    `--alias:@opencode/plugin=${path.join(ROOT, 'test', 'stub-opencode-plugin.cjs')}`,
     `--outfile=${path.join(OUT, 'adapter.cjs')}`,
   ],
   { stdio: 'pipe' }

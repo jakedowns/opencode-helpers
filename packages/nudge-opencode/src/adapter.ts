@@ -34,7 +34,7 @@ import type {
 const CAP_PRODUCERS = ["say", "progress.tree", "progress.stale"];
 const GRACE_PRODUCERS = ["say", "progress.tree", "progress.stale"];
 
-function defaultStatePath(): string {
+export function defaultNudgeStatePath(): string {
   const xdg = process.env.XDG_CONFIG_HOME;
   const base = xdg ? path.join(xdg, "opencode") : path.join(os.homedir(), ".config", "opencode");
   return path.join(base, "nudge-state.json");
@@ -127,7 +127,7 @@ function graceAt(session: NudgeSessionState, group: string): number {
 }
 
 export function createNudgeAdapter(host: NudgeHost, options: NudgeAdapterOptions): NudgeAdapter {
-  const file = options.statePath ?? defaultStatePath();
+  const file = options.statePath ?? defaultNudgeStatePath();
   const standingKey = options.standingKey ?? NUDGE_STANDING_KEY;
   const gapMs = options.gapMs ?? 60_000;
   const graceMs = options.graceMs ?? 10 * 60_000;
