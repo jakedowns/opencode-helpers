@@ -60,6 +60,7 @@ type ResolvedMode = Exclude<Mode, "auto">
 type Options = {
   mode?: Mode
   autoUnmute?: boolean
+  debugLoopback?: boolean
   speakSubagents?: boolean
   sharedRoot?: string
   cacheDir?: string
@@ -398,6 +399,12 @@ type ReplyConfig = {
     }
   }
   playback?: { speak_subagents?: boolean }
+  tunnel?: {
+    provider?: string
+    fallback?: string
+    ttl_minutes?: number
+    qr?: string
+  }
   synthesis?: {
     model?: string
     length_scale?: number
@@ -949,7 +956,24 @@ function slug(text: string): string {
   )
 }
 
-type IndexEntry = { path: string; seconds?: number; at: number; via?: string; session?: string; child?: boolean }
+type IndexEntry = {
+  path: string
+  seconds?: number
+  at: number
+  via?: string
+  /** Human-readable session title, for the sidebar. */
+  session?: string
+  /**
+   * Stable identifiers so another process (the relay, a share link minter) can
+   * map a reply file back to the turn that produced it. `session` is a title
+   * and can change; these cannot.
+   */
+  sessionID?: string
+  workspace?: string
+  /** Assistant message id of the spoken turn, when the entry came from a reply. */
+  messageID?: string
+  child?: boolean
+}
 
 /**
  * Newest-first list the TUI sidebar reads. Kept at the repo root so the TUI
@@ -1004,12 +1028,15 @@ function pickLastAssistant(messages: any[]): { id: string; text: string } | null
   return null
 }
 
-/** Link format: home keeps WAV (no encode at all); away/link mode encodes. */
+/**
+ * Durable format. `auto` now always yields the iOS-friendly link format
+ * (m4a by default); the queue still receives a WAV hardlink for portable
+ * playback, and the WAV in output.directory is deleted after transcoding.
+ * Explicit `format: "wav"` remains available for callers that want it.
+ */
 function effectiveFormat(config: ReplyConfig): "wav" | "mp3" | "m4a" {
   const requested = config.output?.format ?? "auto"
   if (requested !== "auto") return requested
-  const profile = (config.profiles?.active ?? "home").toLowerCase()
-  if (profile !== "away") return "wav"
   return config.output?.link_format ?? "m4a"
 }
 
@@ -1032,7 +1059,14 @@ async function speakDurable(
   root: string,
   cwd: string,
   text: string,
-  opts: { sessionID?: string; noPreamble?: boolean; title?: string | null; voice?: string } = {},
+  opts: {
+    sessionID?: string
+    noPreamble?: boolean
+    title?: string | null
+    voice?: string
+    /** Synthesise/transcode/index, but never enqueue for local playback. */
+    noPlayback?: boolean
+  } = {},
 ): Promise<SpeakResult> {
   activeSpeak += 1
   refreshGenerating(root)
@@ -1044,13 +1078,13 @@ async function speakDurable(
   }
 }
 
-async function lastAssistantText(
+async function lastAssistantMessage(
   ctx: { session: { context: (input: { sessionID: string }) => Promise<any> } },
   sessionID: string,
-): Promise<string | null> {
+): Promise<{ id: string; text: string } | null> {
   try {
     const messages = await ctx.session.context({ sessionID })
-    return pickLastAssistant(messages as any[])?.text ?? null
+    return pickLastAssistant(messages as any[])
   } catch {
     return null
   }
@@ -1062,9 +1096,10 @@ async function speakLastReply(
   location: string,
   sessionID: string,
 ): Promise<SpeakResult | null> {
-  const text = await lastAssistantText(ctx, sessionID)
-  if (!text) return null
-  const cleaned = sanitise(text) || "The previous reply was all code, so there is nothing to read aloud."
+  const message = await lastAssistantMessage(ctx, sessionID)
+  if (!message) return null
+  const cleaned =
+    sanitise(message.text) || "The previous reply was all code, so there is nothing to read aloud."
   const result = await speakDurable(root, location, cleaned, { sessionID })
   recordIndex(root, {
     path: String(result.path),
@@ -1072,6 +1107,9 @@ async function speakLastReply(
     at: Date.now(),
     via: result.via,
     session: result.title ?? undefined,
+    sessionID,
+    workspace: location,
+    messageID: message.id,
   })
   return result
 }
@@ -1102,6 +1140,8 @@ async function speakSummary(
     at: Date.now(),
     via: result.via,
     session: result.title ?? undefined,
+    sessionID,
+    workspace: location,
   })
   return result
 }
@@ -1262,7 +1302,13 @@ async function speakDurableInner(
   root: string,
   cwd: string,
   text: string,
-  opts: { sessionID?: string; noPreamble?: boolean; title?: string | null; voice?: string } = {},
+  opts: {
+    sessionID?: string
+    noPreamble?: boolean
+    title?: string | null
+    voice?: string
+    noPlayback?: boolean
+  } = {},
 ): Promise<SpeakResult> {
   const sessionArgs: string[] = []
   const resolvedTitle =
@@ -1314,14 +1360,17 @@ async function speakDurableInner(
 
   // Local playback-on-this-Mac only suppresses enqueue when this machine is a
   // client; a host always feeds its own queue, whatever the (shared) flag says.
+  // noPlayback is the host-muted case: keep generating and transcoding, but
+  // do not make the queue auto-play.
   const clientPlays = activeMode === "client" && readClientPlayback(root).enabled
+  const skipEnqueue = opts.noPlayback === true || clientPlays
   const audioSeconds = wavDuration(outFile)
   const enqueueArgs = [path.join(root, "audioq.py"), "enqueue", outFile, "--text", spoken]
   if (resolvedTitle) enqueueArgs.push("--session", resolvedTitle)
-  let enq = clientPlays
+  let enq = skipEnqueue
     ? { code: 0, stdout: JSON.stringify({ seconds: Number(audioSeconds.toFixed(3)) }), stderr: "" }
     : await run("python3", enqueueArgs, { cwd })
-  if (!clientPlays && enq.code !== 0 && /no such file/i.test(enq.stderr)) {
+  if (!skipEnqueue && enq.code !== 0 && /no such file/i.test(enq.stderr)) {
     // SMB writeback can lag the piper exit; give the file one more chance.
     await new Promise((resolve) => setTimeout(resolve, 400))
     if (await fileReady(outFile, 1000)) {
@@ -1340,8 +1389,9 @@ async function speakDurableInner(
     throw new Error(`audioq enqueue returned no JSON: ${line.slice(0, 200)}`)
   }
   const format = effectiveFormat(config)
+  const mutedGeneration = opts.noPlayback === true
   let linkFile = linkWav
-  let via = "piper+enqueue"
+  let via = mutedGeneration ? "piper+muted" : clientPlays ? "piper+client" : "piper+enqueue"
   if (format !== "wav") {
     const encoded = outFile.replace(/\.wav$/, format === "m4a" ? ".m4a" : ".mp3")
     const ffmpeg = ffmpegFor(config)
@@ -1357,7 +1407,7 @@ async function speakDurableInner(
     )
     if (convert.code === 0 && existsSync(encoded) && statSync(encoded).size > 0) {
       linkFile = path.join(configuredDir, path.basename(encoded))
-      via = `piper+${format}+enqueue`
+      via = `piper+${format}${mutedGeneration ? "+muted" : clientPlays ? "+client" : "+enqueue"}`
       try {
         unlinkSync(outFile) // the queue holds its own link or copy
       } catch {
@@ -2176,6 +2226,83 @@ export default Plugin.define({
           }
           return await voiceState(root, args.directory ?? location, args.sessionID, mode)
         },
+        share: async (input: unknown) => {
+          const args = (input ?? {}) as {
+            directory?: string
+            sessionID?: string
+            path?: string
+            ttl?: number
+            loopback?: boolean
+          }
+          const dir = args.directory ?? location
+          const source = args.path ? path.basename(args.path) : ""
+          if (!args.path) throw new Error("share needs a path")
+          setLastAction(root, "share", "running", source)
+          try {
+            const config = await readConfig(root, dir)
+            const outputDir = localOutputDir(root, config.output?.directory || DEFAULT_OUTPUT_DIR)
+            const local = localPath(root, args.path)
+            const ttl = Math.max(5, Math.round(Number(args.ttl) || 900))
+            const provider = String(config.tunnel?.provider || "opentunnel")
+            const serverTtl = Math.max(1, Math.round(Number(config.tunnel?.ttl_minutes) || 30))
+            const shareArgs = [
+              path.join(root, "share.py"),
+              "share",
+              local,
+              "--output-dir",
+              outputDir,
+              "--state-dir",
+              path.join(dir, ".dev"),
+              "--tunnel",
+              provider,
+              "--ttl",
+              String(ttl),
+              "--ttl-minutes",
+              String(serverTtl),
+              "--json",
+            ]
+            if (args.loopback === true) shareArgs.push("--loopback-links")
+            const fallback = config.tunnel?.fallback
+            if (fallback) shareArgs.push("--fallback", String(fallback))
+            const result = await run("python3", shareArgs, { cwd: dir, timeoutMs: 90_000 })
+            if (result.code !== 0) {
+              const lines = result.stderr.trim().split("\n").filter(Boolean)
+              throw new Error(lines.pop() || `share.py exited ${result.code}`)
+            }
+            const line = result.stdout.trim().split("\n").filter(Boolean).pop() || ""
+            const payload = JSON.parse(line) as {
+              url?: string
+              expires_at?: number
+              base_url?: string
+              local_url?: string
+              path?: string
+              name?: string
+              tunnel?: string
+              loopback?: boolean
+              server_expires_at?: number
+            }
+            if (!payload.url || !payload.base_url) throw new Error("share.py returned no URL")
+            setLastAction(root, "share", "ok", source)
+            logAction(root, "share", "ok", source)
+            return {
+              url: String(payload.url),
+              expiresAt: Number(payload.expires_at || 0),
+              baseUrl: String(payload.base_url),
+              localUrl: String(payload.local_url || payload.base_url),
+              path: String(payload.path || local),
+              name: String(payload.name || source),
+              tunnel: String(payload.tunnel || provider),
+              loopback: payload.loopback === true,
+              ...(Number.isFinite(Number(payload.server_expires_at))
+                ? { serverExpiresAt: Number(payload.server_expires_at) }
+                : {}),
+            }
+          } catch (error) {
+            setLastAction(root, "share", "error", String(error))
+            logAction(root, "share", "error", String(error))
+            throw error
+          }
+        },
         remove: async (input: unknown) => {
           const args = (input ?? {}) as { directory?: string; sessionID?: string; path?: string }
           if (args.path) {
@@ -2365,7 +2492,7 @@ export default Plugin.define({
         editor.add({
           name: "speak",
           description:
-            "Synthesise text to a WAV in the reply directory and enqueue it for local playback. Returns path, duration and generation time.",
+            "Synthesise text to a durable audio file (m4a by default; the queue keeps an ephemeral WAV) and enqueue it for local playback. Returns path, duration and generation time.",
           input: {
             type: "object",
             properties: {
@@ -2523,6 +2650,16 @@ export default Plugin.define({
             log(`muted (${JSON.stringify(mutes)})`)
             return
           }
+          // A muted host still generates the durable reply (and share link),
+          // but it must not enqueue it into the drainer's auto-play queue.
+          let suppressPlayback = false
+          if (mode === "host") {
+            const output = await audioStatus()
+            if (output.available && (output.muted || output.volume === 0)) {
+              suppressPlayback = true
+              log("host output is muted; generating without enqueue")
+            }
+          }
           const messages = await ctx.session.context({ sessionID: event.sessionID })
           const last = pickLastAssistant(messages as any[])
           if (!last) {
@@ -2567,7 +2704,11 @@ export default Plugin.define({
             const title = (await sessionTitle(root, event.sessionID)) ?? "this session"
             const notice = noticeTemplate.replaceAll("{session}", title)
             log(`nothing speakable in ${last.id}; announcing`)
-            const result = await speakDurable(root, location, notice, { sessionID: event.sessionID, noPreamble: true })
+            const result = await speakDurable(root, location, notice, {
+              sessionID: event.sessionID,
+              noPreamble: true,
+              noPlayback: suppressPlayback,
+            })
             recordIndex(root, {
               path: String(result.path),
               seconds: result.seconds,
@@ -2586,6 +2727,7 @@ export default Plugin.define({
             const result = await speakDurable(root, location, chunk, {
               sessionID: event.sessionID,
               noPreamble: index > 0,
+              noPlayback: suppressPlayback,
             })
             recordIndex(root, {
               path: String(result.path),
