@@ -493,7 +493,7 @@ export default Plugin.define({
         get title() {
           return ctx.t("title");
         },
-        order: 35,
+        order: 135,
         kind: "menu",
         icon: ICON,
       },
@@ -507,7 +507,7 @@ export default Plugin.define({
       title: ctx.t("title"),
       description: ctx.t("description"),
       icon: ICON,
-      order: 35,
+      order: 135,
       run: () => {
         const current = ctx.sessions.current();
         if (!current) return;
