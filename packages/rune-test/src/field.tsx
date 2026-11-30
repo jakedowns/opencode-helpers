@@ -360,12 +360,14 @@ export function Field() {
         </div>
       </Show>
 
+      {/* Two lines, like the Luau bench: the hint wraps on its own and the meter gets the
+          next one, instead of being squeezed off the end of the same row. */}
       <div
         style={{
           ...muted,
           display: "flex",
-          "align-items": "baseline",
-          gap: "8px",
+          "flex-direction": "column",
+          gap: "2px",
           padding: "6px 0 0",
           "font-size": "10.5px",
           "line-height": "1.4",
@@ -378,11 +380,7 @@ export function Field() {
               ? "Hover a tile: the light follows, and it heats along a blackbody ramp."
               : "Six half-alpha faces, projected and sorted back to front."}
         </span>
-        <span
-          style={{ "margin-left": "auto", "white-space": "nowrap", "font-size": "10px", opacity: "0.9" }}
-        >
-          {meter()}
-        </span>
+        <span style={{ "font-size": "10px", opacity: "0.9" }}>{meter()}</span>
       </div>
     </div>
   );

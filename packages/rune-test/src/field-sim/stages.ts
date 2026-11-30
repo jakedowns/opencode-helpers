@@ -66,6 +66,34 @@ function blackbody(heat: number): Rgb {
   ];
 }
 
+/**
+ * A soft, round light: a radial gradient over a square bounding box, so the
+ * gradient clips itself. Three interpolated stops approximate the Luau
+ * glow()'s squared falloff (alpha = (1 - d)^2 * strength).
+ */
+function glow(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number,
+  color: Rgb,
+  strength: number,
+): void {
+  if (radius <= 0 || strength <= 0) return;
+  const gradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+  const stops: ReadonlyArray<readonly [number, number]> = [
+    [0, strength],
+    [0.35, strength * 0.42],
+    [0.7, strength * 0.09],
+    [1, 0],
+  ];
+  for (const [offset, alpha] of stops) {
+    gradient.addColorStop(offset, css(color, Math.min(1, Math.max(0, alpha))));
+  }
+  ctx.fillStyle = gradient;
+  ctx.fillRect(cx - radius, cy - radius, radius * 2, radius * 2);
+}
+
 export function createBevel(width: number, height: number): Bevel {
   let lightX = width / 2;
   let lightY = height * 0.2;
@@ -154,14 +182,11 @@ export function createBevel(width: number, height: number): Bevel {
       const ember = blackbody(own);
       const neighbour = blackbody(Math.max(0.25, cast));
 
-      // The halo first: three steps, so the glow reads before the tile covers it.
-      if (own > 0.06) {
-        for (let step = 3; step >= 1; step -= 1) {
-          const grow = step * 6 * own;
-          const tint = shade(ember, 0.18 + 0.14 * (3 - step));
-          ctx.fillStyle = css(tint);
-          ctx.fillRect(x - grow, y - grow, tile + grow * 2, tile + grow * 2);
-        }
+      // The halo: a wide, soft radial glow under the tile, then a tighter warm
+      // core, so an ember bleeds into the field instead of sitting in a square.
+      if (own > 0.03) {
+        glow(ctx, cx, cy, tile * 0.55 + 34 * own, ember, 0.14 + 0.4 * own);
+        glow(ctx, cx, cy, tile * 0.4 + 8 * own, ember, 0.2 + 0.5 * own);
       }
 
       // The socket reads as a recess; the face sits inside it.
@@ -198,12 +223,8 @@ export function createBevel(width: number, height: number): Bevel {
       // Specular from the pointer, dimmer while the tile glows: it is lit from within.
       const sx = cx + hx * tile * 0.24;
       const sy = cy + hy * tile * 0.24;
-      const outer = specRadius * 1.7;
-      const spec = 0.9 + 0.7 * atten;
-      ctx.fillStyle = css(shade(lift, spec));
-      ctx.fillRect(sx - outer, sy - outer, outer * 2, outer * 2);
-      ctx.fillStyle = css(mix([255, 255, 255], ember, own * 0.8));
-      ctx.fillRect(sx - specRadius, sy - specRadius, specRadius * 2, specRadius * 2);
+      glow(ctx, sx, sy, specRadius * 2.3, lift, 0.16 + 0.26 * atten);
+      glow(ctx, sx, sy, specRadius, mix([255, 255, 255], ember, own * 0.8), 0.22 + 0.55 * atten);
     }
   }
 

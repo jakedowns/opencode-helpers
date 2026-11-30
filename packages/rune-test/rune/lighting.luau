@@ -75,6 +75,52 @@ local function blackbody(heat: number): { number }
     }
 end
 
+--- A round, soft light: every pixel in the radius gets the colour with an alpha that falls
+--- off from the centre, blended over what is already there. Over the transparent field that is
+--- a glow; over a tile it is a highlight. This is what makes a light read as round instead of
+--- as a stack of squares.
+local function glow(buf: buffer, width: number, height: number, cx: number, cy: number, radius: number, color: { number }, strength: number)
+    if radius <= 0 or strength <= 0 then
+        return
+    end
+    local x0 = math.max(0, math.floor(cx - radius))
+    local y0 = math.max(0, math.floor(cy - radius))
+    local x1 = math.min(width, math.ceil(cx + radius))
+    local y1 = math.min(height, math.ceil(cy + radius))
+    local red = math.floor(color[1] + 0.5)
+    local green = math.floor(color[2] + 0.5)
+    local blue = math.floor(color[3] + 0.5)
+    if red == 0 and green == 0 and blue == 0 then
+        return
+    end
+
+    for y = y0, y1 - 1 do
+        local dy = (y + 0.5) - cy
+        for x = x0, x1 - 1 do
+            local dx = (x + 0.5) - cx
+            local distance = math.sqrt(dx * dx + dy * dy) / radius
+            if distance < 1 then
+                -- Squared falloff: soft at the rim, dense in the middle.
+                local edge = 1 - distance
+                local alpha = math.floor(edge * edge * strength * 255)
+                if alpha > 0 then
+                    local at = (y * width + x) * 4
+                    local sa = alpha / 255
+                    local inv = 1 - sa
+                    local dr = buffer.readu8(buf, at)
+                    local dg = buffer.readu8(buf, at + 1)
+                    local db = buffer.readu8(buf, at + 2)
+                    local da = buffer.readu8(buf, at + 3)
+                    buffer.writeu8(buf, at, math.floor(red * sa + dr * inv))
+                    buffer.writeu8(buf, at + 1, math.floor(green * sa + dg * inv))
+                    buffer.writeu8(buf, at + 2, math.floor(blue * sa + db * inv))
+                    buffer.writeu8(buf, at + 3, math.max(da, alpha))
+                end
+            end
+        end
+    end
+end
+
 local function pixel(color: { number }, alpha: number): string
     return string.char(
         math.floor(color[1] + 0.5),
@@ -247,13 +293,12 @@ local function makeStage(width: number, height: number, resolve: (token: string)
             local ember = blackbody(own)
             local neighbour = blackbody(math.clamp(cast, 0.25, 1))
 
-            -- The halo first: three steps, so the glow reads before the tile covers it.
-            if own > 0.06 then
-                for step = 3, 1, -1 do
-                    local grow = step * 6 * own
-                    local tint = shade(ember, 0.18 + 0.14 * (3 - step))
-                    rect(frame, width, height, x - grow, y - grow, tile + grow * 2, tile + grow * 2, pixel(tint, 255), cache)
-                end
+            -- The halo: a wide, soft radial glow under the tile, then a tighter warm core, so
+            -- an ember bleeds into the field around it instead of sitting in a square.
+            if own > 0.03 then
+                local spread = tile * 0.55 + 34 * own
+                glow(frame, width, height, cx, cy, spread, ember, 0.14 + 0.40 * own)
+                glow(frame, width, height, cx, cy, tile * 0.40 + 8 * own, ember, 0.20 + 0.50 * own)
             end
 
             rect(frame, width, height, x, y, tile, tile, socket, cache)
@@ -282,10 +327,8 @@ local function makeStage(width: number, height: number, resolve: (token: string)
             -- Specular from the pointer, dimmer while the tile glows: it is lit from within.
             local sx = cx + hx * tile * 0.24
             local sy = cy + hy * tile * 0.24
-            local outer = specRadius * 1.7
-            local spec = 0.9 + 0.7 * atten
-            rect(frame, width, height, sx - outer, sy - outer, outer * 2, outer * 2, pixel(shade(lift, spec), 255), cache)
-            rect(frame, width, height, sx - specRadius, sy - specRadius, specRadius * 2, specRadius * 2, pixel(mix({ 255, 255, 255 }, ember, own * 0.8), 255), cache)
+            glow(frame, width, height, sx, sy, specRadius * 2.3, lift, 0.16 + 0.26 * atten)
+            glow(frame, width, height, sx, sy, specRadius, mix({ 255, 255, 255 }, ember, own * 0.8), 0.22 + 0.55 * atten)
         end
         return frame
     end

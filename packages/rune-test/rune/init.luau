@@ -194,11 +194,10 @@ return plugin.defineWindow(function(ctx)
                             end
                         end),
                     }))
-                    table.insert(children, ui.row({ align = "center", gap = 8 }, {
-                        ui.text(hint(), BODY),
-                        ui.spacer({}),
-                        ui.text(string.format("%.0f fps · paint %.1f ms", fps, paintMs), WEAK),
-                    }))
+                    -- Two lines: the hint wraps on its own, and the meter gets the next one
+                    -- instead of being squeezed off the end of the same row.
+                    table.insert(children, ui.text(hint(), BODY))
+                    table.insert(children, ui.text(string.format("%.0f fps · paint %.1f ms", fps, paintMs), WEAK))
                 else
                     table.insert(children, ui.text("Images:CreateSurface refused a live surface, so the field is off.", {
                         size = 11.5,
