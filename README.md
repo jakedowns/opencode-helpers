@@ -1,9 +1,6 @@
 # opencode-helpers
 
-Shared packages for OpenCode plugins.
-
-**Status:** Phase 0 scaffold. Not published. Do not push, tag, or `npm publish`
-until the maintainer confirms.
+monorepo
 
 ## Packages
 
@@ -15,17 +12,15 @@ until the maintainer confirms.
 | `@jakedowns/opencode-agentbook` | Agentbook panel for OpenCode Desktop: a session's thread beside the conversation |
 | `@jakedowns/opencode-search` | Find a past session by what was said in it: `/search-messages` over the local full-text index |
 | `@jakedowns/opencode-media-panel` | Media panel for OpenCode Desktop: the session's images, files and links, beside the conversation |
+| `@jakedowns/opencode-review-panel` | Unread-session inbox beside the conversation: open, keep unread, or mark read |
+| `@jakedowns/opencode-launcher-panel` | Every side panel as a responsive grid: three columns down to one |
 | `@jakedowns/opencode-session-inspector` | Session Inspector for OpenCode Desktop: what the session can read, write and run, and which rule decides it |
 | `@jakedowns/opencode-theme-picker` | Theme next/prev keys, a hover-to-preview grid panel, a theme editor, and a visual gallery |
+| `@jakedowns/opencode-rune-test` | Rune test bench for OpenCode Desktop: run Luau snippets, and open the terminal, file and diff surfaces |
 
-The panel packages are **local only** — not on npm yet, so they are loaded from
-this checkout by path (`packages/agentbook-plugin`, `packages/opencode-search`,
-`packages/media-panel`, `packages/session-inspector`), not by package name. Add
-an npm link to the table when each is published.
+Consumers: 
 
-Consumers: [`@jakedowns/progress-tool-opencode-plugin`](https://www.npmjs.com/package/@jakedowns/progress-tool-opencode-plugin), the voice plugin
-(`packages/audio-tool`, also reachable at `/media/share/opencode-audio-tool` via
-a relative symlink), and future tools.
+- [`@jakedowns/progress-tool-opencode-plugin`](https://www.npmjs.com/package/@jakedowns/progress-tool-opencode-plugin) uses the voice plugin (`packages/audio-tool`, also reachable via a relative symlink as-needed)
 
 `packages/audio-tool` deliberately has **no `exports` map**: its package name is
 for npm workspaces, while OpenCode discovers its `index.ts` / `tui.js` /
@@ -39,6 +34,3 @@ npm install
 npm test
 npm run build
 ```
-
-No package is published yet. The release workflow will be added with the first
-tagged release; see `TODO-nudges.md` in the progress-tool repo.
