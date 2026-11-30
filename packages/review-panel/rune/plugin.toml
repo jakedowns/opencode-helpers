@@ -1,0 +1,9 @@
+id = "jakedowns-inbox"
+name = "Review inbox"
+version = "1.0.0"
+contract = "1.0"
+description = "Sessions with unread activity, as a compact inbox"
+
+[[stores]]
+name = "marks"
+scope = "global"
