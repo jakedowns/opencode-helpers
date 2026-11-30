@@ -92,9 +92,13 @@ the tunnel only forwards bytes. "Private" means TLS terminates on this machine
 tunnel can be opened, say so and ask — never fall back to a public upload or to
 a local path the user cannot reach.
 
-**This path is specified but not implemented yet.** Until `audioq.py share`
-exists, `away` means text replies; see `docs/remote-audio-pairing.md` for the
-protocol, the tunnel choice, and the back-port plan.
+**This path is implemented in `share.py`.** `audioq.py share FILE` starts or
+reuses a loopback file server plus the configured tunnel, and prints an
+expiring URL for that one reply. Only `reply-*.wav|mp3|m4a` files inside
+`output.directory` are served; nothing is uploaded. `audioq.py serve` keeps the
+server in the foreground, and `audioq.py pair` / `devices` / `revoke` manage
+per-device keys. See `docs/remote-audio-pairing.md` for the protocol, the
+tunnel choice, and the security notes.
 
 Switching: edit `profiles.active`, or just tell the agent "I'm away today".
 Because no code reads this section, the agent must actually honour it — check
@@ -116,6 +120,7 @@ future agent can tell whether a local copy still matches this repo.
 | 7 | 2026-11-26 | `output.retention.auto_purge_minutes` (30); sweeps run every 5 minutes |
 | 8 | 2026-11-26 | `output.format: auto` (home = WAV, no encode); `link_format` m4a/96k for away; replay reuses archived WAV |
 | 9 | 2026-11-27 | `synthesis.piper_bin` (per-machine binary; macOS host); plugin mode can be overridden per machine |
+| 10 | 2026-11-28 | `output.format: auto` = durable m4a (queue keeps an ephemeral WAV); intermediate WAV deleted after enqueue; share links use a `/p/` player page with a direct download |
 
 Rules:
 
@@ -138,13 +143,20 @@ plugin resolves the right binary itself; a hand-run command on the Mac uses
 ```sh
 REPO=/media/share/opencode-audio-tool
 OUT=/media/share/tmp/audio/opencode-audio-tool/reply-topic-fast.wav
+LINK=${OUT%.wav}.m4a
 
-# 1. synthesise to a stable path (the path you will link)
+# 1. synthesise to a stable WAV (piper's native output)
 printf '%s\n' "the transcript" | "$REPO/piper/piper" \
   --model "$REPO/voices/voice.onnx" --output_file "$OUT" --length_scale 0.67
 
-# 2. enqueue that file (hardlink: the link keeps working after playback)
+# 2. enqueue that file (hardlink: the queue keeps playing after step 3)
 python3 "$REPO/audioq.py" enqueue "$OUT" --text "the transcript"
+
+# 3. durable link format: m4a; then drop the intermediate WAV.
+#    The plugin's auto-speak/voice_speak paths do these two steps automatically.
+"$FFMPEG" -y -hide_banner -loglevel error -i "$OUT" \
+  -c:a aac -b:a 96k -movflags +faststart "$LINK"
+rm -f "$OUT"
 
 # or let the queue synthesise (item then moves to played/, so do not link it)
 python3 "$REPO/audioq.py" say "the transcript"
@@ -163,15 +175,28 @@ Quote the audio at the bottom of the reply, with duration, speed and generation
 time — no timestamps:
 
 ```
-**Audio:** `/media/share/tmp/audio/opencode-audio-tool/reply-topic-fast.wav` (34.2 s · 1.5× · gen 1.8 s)
+**Audio:** `/media/share/tmp/audio/opencode-audio-tool/reply-topic-fast.m4a` (34.2 s · 1.5× · gen 1.8 s)
 ```
 
 Never block the text reply on playback, and never treat a missing sound device
 as an error in the reply.
 
 Under the `away` profile, steps 2 and the drainer do not apply: skip
-`enqueue`, do not start `--serve --drain`, and upload the WAV once through a
-private, expiring link; put that link inline in the reply.
+`enqueue`, do not start `--serve --drain`, and share the file through the
+private, expiring tunnel; put that link inline in the reply.
+
+```sh
+# macOS/iOS-friendly link (cfg@10 m4a); starts the tunnel if needed
+python3 "$REPO/audioq.py" share "${OUT%.wav}.m4a" --ttl 900
+# -> https://<route>.opentunnel.xyz/p/reply-....m4a?t=<token>
+```
+
+Do not paste tokens into logs, commits, or the audio transcript. The link is a
+bearer capability until it expires; the tunnel dies with `--ttl-minutes` (30 by
+default). `audioq.py pair` is for a phone that should hold a 15-minute device
+token instead of a pasted link. If `opentunnel` is absent and the fallback is
+used, the URL is `http://<node>.ts.net/...` (tailnet-only; WireGuard encrypts
+it).
 
 ## 6. Queue etiquette (the invariants that matter)
 

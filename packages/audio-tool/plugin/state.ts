@@ -20,8 +20,9 @@ export type QueueStats = {
   playing: number
   failed: number
   playingSession?: string
+  playingSessionID?: string
 }
-export type LastSpeaker = { at: number; session: string }
+export type LastSpeaker = { at: number; session: string; sessionID?: string }
 export type Generating = { at: number; count: number }
 export type ClientPlayback = { at: number; enabled: boolean }
 export type LastAction = { at: number; kind: string; status: "running" | "ok" | "empty" | "error"; detail?: string }
@@ -38,6 +39,8 @@ export type Playback = {
 }
 export type Mode = "auto" | "host" | "client"
 export type ModeOverride = { at: number; mode: Mode }
+/** Where a recap goes: phone notification, SMS, or nowhere (host may speak it). */
+export type RecapDelivery = "push" | "sms" | "host"
 
 export type VoiceSessionStats = {
   turns: number
@@ -59,6 +62,8 @@ export type VoiceState = {
   projects: Record<string, boolean>
   sessions: Record<string, boolean>
   sidebar: boolean
+  /** A single recap target; missing or unknown values mean "push". */
+  recapDelivery: RecapDelivery
   lastAction?: LastAction
   lastPurge?: LastPurge
   lastAttempt?: LastPurge
@@ -74,7 +79,18 @@ export type VoiceState = {
   playbacks?: Record<string, Playback>
 }
 
-const EMPTY: VoiceState = { global: false, projects: {}, sessions: {}, sidebar: true }
+const EMPTY: VoiceState = {
+  global: false,
+  projects: {},
+  sessions: {},
+  sidebar: true,
+  recapDelivery: "push",
+}
+
+/** One picker, one value: anything unknown (or missing) falls back to "push". */
+export function normaliseRecapDelivery(raw: unknown): RecapDelivery {
+  return raw === "sms" || raw === "host" ? raw : "push"
+}
 
 function normalisePlayback(raw: unknown): Playback {
   const value = (raw ?? {}) as {
@@ -112,6 +128,7 @@ export function readState(root: string): VoiceState {
       projects: parsed?.projects && typeof parsed.projects === "object" ? parsed.projects : {},
       sessions: parsed?.sessions && typeof parsed.sessions === "object" ? parsed.sessions : {},
       sidebar: parsed?.sidebar !== false,
+      recapDelivery: normaliseRecapDelivery(parsed?.recapDelivery),
       lastAction:
         parsed?.lastAction && typeof parsed.lastAction.at === "number"
           ? {
@@ -131,7 +148,13 @@ export function readState(root: string): VoiceState {
           : undefined,
       lastSpeaker:
         parsed?.lastSpeaker && typeof parsed.lastSpeaker.at === "number" && parsed.lastSpeaker.session
-          ? { at: parsed.lastSpeaker.at, session: String(parsed.lastSpeaker.session) }
+          ? {
+              at: parsed.lastSpeaker.at,
+              session: String(parsed.lastSpeaker.session),
+              ...(typeof parsed.lastSpeaker.sessionID === "string" && parsed.lastSpeaker.sessionID
+                ? { sessionID: parsed.lastSpeaker.sessionID }
+                : {}),
+            }
           : undefined,
       queue:
         parsed?.queue && typeof parsed.queue.at === "number"
@@ -142,6 +165,9 @@ export function readState(root: string): VoiceState {
               failed: Number(parsed.queue.failed) || 0,
               ...(typeof parsed.queue.playingSession === "string" && parsed.queue.playingSession
                 ? { playingSession: parsed.queue.playingSession }
+                : {}),
+              ...(typeof parsed.queue.playingSessionID === "string" && parsed.queue.playingSessionID
+                ? { playingSessionID: parsed.queue.playingSessionID }
                 : {}),
             }
           : undefined,
@@ -278,6 +304,12 @@ export function setSidebar(root: string, visible: boolean): VoiceState {
   return writeState(root, state)
 }
 
+export function setRecapDelivery(root: string, value: RecapDelivery): VoiceState {
+  const state = readState(root)
+  state.recapDelivery = normaliseRecapDelivery(value)
+  return writeState(root, state)
+}
+
 export function setLastPurge(root: string, removed: number, bytes: number): VoiceState {
   const state = readState(root)
   state.lastPurge = { at: Date.now(), removed, bytes }
@@ -298,12 +330,22 @@ export function setAudio(root: string, status: AudioStatus): VoiceState {
 
 export function setQueue(
   root: string,
-  counts: { queued: number; playing: number; failed: number; playingSession?: string },
+  counts: {
+    queued: number
+    playing: number
+    failed: number
+    playingSession?: string
+    playingSessionID?: string
+  },
 ): VoiceState {
   const state = readState(root)
   state.queue = { at: Date.now(), ...counts }
   if (counts.playingSession) {
-    state.lastSpeaker = { at: Date.now(), session: counts.playingSession }
+    state.lastSpeaker = {
+      at: Date.now(),
+      session: counts.playingSession,
+      ...(counts.playingSessionID ? { sessionID: counts.playingSessionID } : {}),
+    }
   }
   return writeState(root, state)
 }
@@ -450,34 +492,56 @@ function normaliseOverride(raw: { at?: number; mode?: string } | undefined): Mod
 }
 
 export function readModeOverride(root: string): ModeOverride {
+  const own = readModeOverrideFor(root, hostname())
+  if (own.mode !== "auto") return own
   try {
     const raw = JSON.parse(readFileSync(modeOverridePath(root), "utf8")) as ModeOverrideFile
-    const own = raw.hosts && typeof raw.hosts === "object" ? raw.hosts[hostname()] : undefined
-    if (own) return normaliseOverride(own)
     // Legacy file from before per-host storage: it was written by whoever last
     // flipped the switch, so honour it only when it names this machine.
     if (raw.mode && raw.hosts === undefined) return normaliseOverride(raw)
-    return { at: 0, mode: "auto" }
   } catch {
-    return { at: 0, mode: "auto" }
+    /* no file */
   }
+  return { at: 0, mode: "auto" }
+}
+
+/** One named machine's override, whoever wrote it (the GUI's Fix writes another host's). */
+export function readModeOverrideFor(root: string, machine: string): ModeOverride {
+  try {
+    const raw = JSON.parse(readFileSync(modeOverridePath(root), "utf8")) as ModeOverrideFile
+    const own = raw.hosts && typeof raw.hosts === "object" ? raw.hosts[machine] : undefined
+    if (own) return normaliseOverride(own)
+  } catch {
+    /* no file */
+  }
+  return { at: 0, mode: "auto" }
 }
 
 export function writeModeOverride(root: string, mode: Mode): ModeOverride {
+  return writeModeOverrideFor(root, hostname(), mode)
+}
+
+/**
+ * Set one named machine's mode in the shared override file. The GUI's "Fix"
+ * uses this to make another host a client without touching this machine: the
+ * file already keeps one entry per hostname, so writing someone else's entry
+ * is the same edit, keyed differently.
+ */
+export function writeModeOverrideFor(root: string, machine: string, mode: Mode): ModeOverride {
   const file = modeOverridePath(root)
   let hosts: Record<string, { at: number; mode: Mode }> = {}
   try {
     const parsed = JSON.parse(readFileSync(file, "utf8")) as ModeOverrideFile
     if (parsed.hosts && typeof parsed.hosts === "object") {
       hosts = Object.fromEntries(
-        Object.entries(parsed.hosts).map(([machine, value]) => [machine, normaliseOverride(value)]),
+        Object.entries(parsed.hosts).map(([key, value]) => [key, normaliseOverride(value)]),
       )
     }
   } catch {
     /* first write */
   }
   const value: ModeOverride = { at: Date.now(), mode }
-  hosts[hostname()] = value
+  hosts[machine] = value
   const tmp = `${file}.${process.pid}-${Date.now().toString(36)}.part`
   const payload = `${JSON.stringify({ hosts }, null, 2)}\n`
   try {
@@ -515,6 +579,20 @@ export function setHostHeartbeat(root: string, machine: string): VoiceState {
     if (now - at > HEARTBEAT_KEEP_MS) delete hosts[name]
   }
   state.hosts = hosts
+  return writeState(root, state)
+}
+
+/** Stop advertising this machine as a host, so another host's panel clears its
+ *  "also host" warning at once instead of waiting for the timestamp to age out. */
+export function clearHostHeartbeat(root: string, machine: string): VoiceState {
+  const state = readState(root)
+  if (state.hostHeartbeat?.machine === machine) delete state.hostHeartbeat
+  if (state.hosts && machine in state.hosts) {
+    const hosts = { ...state.hosts }
+    delete hosts[machine]
+    if (Object.keys(hosts).length) state.hosts = hosts
+    else delete state.hosts
+  }
   return writeState(root, state)
 }
 

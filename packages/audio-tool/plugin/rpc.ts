@@ -13,6 +13,7 @@ const entry = {
     seconds: { type: "number" },
     at: { type: "number" },
     session: { type: "string" },
+    sessionID: { type: "string" },
     child: { type: "boolean" },
   },
   required: ["path", "at"],
@@ -36,6 +37,7 @@ const state = {
     entries: { type: "array", items: entry },
     mutes,
     sidebar: { type: "boolean" },
+    recapDelivery: { type: "string", enum: ["push", "sms", "host"] },
     mode: { type: "string", enum: ["host", "client", "remote"] },
     modeSource: { type: "string", enum: ["option", "override", "auto"] },
     modeOverride: {
@@ -93,6 +95,7 @@ const state = {
         playing: { type: "number" },
         failed: { type: "number" },
         playingSession: { type: "string" },
+        playingSessionID: { type: "string" },
       },
       required: ["queued", "playing", "failed"],
       additionalProperties: false,
@@ -170,6 +173,7 @@ const state = {
       properties: {
         at: { type: "number" },
         session: { type: "string" },
+        sessionID: { type: "string" },
     child: { type: "boolean" },
       },
       required: ["at", "session"],
@@ -260,6 +264,8 @@ export const Voice = Rpc.define({
         properties: {
           ...location,
           mode: { type: "string", enum: ["auto", "host", "client"] },
+          // Another machine's hostname: set its mode instead of this one's.
+          machine: { type: "string" },
         },
         required: ["directory", "mode"],
         additionalProperties: false,
@@ -275,12 +281,21 @@ export const Voice = Rpc.define({
       },
       output: state,
     },
+    clearQueue: {
+      input: {
+        type: "object",
+        properties: location,
+        required: ["directory"],
+        additionalProperties: false,
+      },
+      output: state,
+    },
     playback: {
       input: {
         type: "object",
         properties: {
           ...location,
-          action: { type: "string", enum: ["pause", "resume", "seek", "rate"] },
+          action: { type: "string", enum: ["pause", "resume", "seek", "rate", "next"] },
           position: { type: "number" },
           rate: { type: "number" },
         },
@@ -331,6 +346,54 @@ export const Voice = Rpc.define({
       },
       output: state,
     },
+    localPath: {
+      input: {
+        type: "object",
+        properties: {
+          ...location,
+          path: { type: "string" },
+        },
+        required: ["directory", "path"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+        },
+        required: ["path"],
+        additionalProperties: false,
+      },
+    },
+    share: {
+      input: {
+        type: "object",
+        properties: {
+          ...location,
+          path: { type: "string" },
+          ttl: { type: "number" },
+          loopback: { type: "boolean" },
+        },
+        required: ["directory", "path"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          url: { type: "string" },
+          expiresAt: { type: "number" },
+          baseUrl: { type: "string" },
+          localUrl: { type: "string" },
+          path: { type: "string" },
+          name: { type: "string" },
+          tunnel: { type: "string" },
+          loopback: { type: "boolean" },
+          serverExpiresAt: { type: "number" },
+        },
+        required: ["url", "expiresAt", "baseUrl", "localUrl", "path", "name", "tunnel"],
+        additionalProperties: false,
+      },
+    },
     remove: {
       input: {
         type: "object",
@@ -360,6 +423,18 @@ export const Voice = Rpc.define({
         type: "object",
         properties: { visible: { type: "boolean" } },
         required: ["visible"],
+        additionalProperties: false,
+      },
+      output: state,
+    },
+    setRecapDelivery: {
+      input: {
+        type: "object",
+        properties: {
+          ...location,
+          value: { type: "string", enum: ["push", "sms", "host"] },
+        },
+        required: ["directory", "value"],
         additionalProperties: false,
       },
       output: state,

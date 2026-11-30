@@ -1,9 +1,47 @@
 # Remote audio access — design
 
-Status: decided; implementation not started. Pairing was derived from
-OpenCode v2.3.2 (read out of its shipped binary) and cross-checked against
-what it deliberately leaves out; transport was chosen after comparing relayed
-and tailnet options.
+Status: decided; phases 1–5 implemented in `share.py`, with the CLI and plugin
+share surface wired (phase 6 partial). Pairing was derived from OpenCode v2.3.2
+(read out of its shipped binary) and cross-checked against what it deliberately
+leaves out; transport was chosen after comparing relayed and tailnet options.
+
+## Implementation status (2026-11-28)
+
+| Phase | State |
+|---|---|
+| 1. Local file server | **Done.** `AudioShare` in `share.py`: loopback bind, GET/HEAD, single Range, `^reply-.*\.(wav\|mp3\|m4a)$`, realpath containment, no listing, 404 by default, short private cache. |
+| 2. Devices + pairing | **Done.** `audioq.py pair`, `devices`, `revoke`; hashed single-use codes (300 s, 5 tries), hashed device keys, `.dev/audio-pairing.json` + `.dev/audio-pairing.secret` at 0600. |
+| 3. Session tokens | **Done.** `POST /session` with `Authorization: Device <key>`; 15-minute `<exp>.<hmac>` token bound to the device. Revoking a device invalidates its tokens immediately. |
+| 4. Tunnel control | **Done.** `--tunnel opentunnel\|tailscale\|tailscale-https\|none\|auto`; `opentunnel route add`/`route remove`, `tailscale serve --bg --http=80`/`off` (or `tailscale-https` for `--https=443`), `--ttl-minutes`, cleanup on exit; `--tunnel-cmd`/`--tunnel-cleanup` for tests. |
+| 5. QR | **Done.** `audioq.py pair` prints an ANSI QR via `qrencode` when installed, otherwise the URL and install hint. |
+| 6. Config + share | **Partial.** `share` reads `output.directory` and `tunnel.*`; `audioq.py share FILE` prints an expiring `/p/` player URL; the page embeds `<audio>` and a direct-download button. Plugin RPC `share` and GUI per-row **copy/open link** buttons. `away` auto-speak still refuses, so the transcript link is an agent/CLI step. |
+
+Deliberate deviations from the original sketch:
+
+- The file-name whitelist accepts `.mp3` and `.m4a` as well as `.wav`, because
+  cfg@10 makes m4a the default durable output; old WAVs remain shareable until
+  retention removes them.
+- A copied `share` link carries a **file-scoped share token** (`audioq-share-v1`,
+  15 min) rather than a device session token. It is a bearer capability: anyone
+  with the URL can fetch that one file until it expires. Pairing + device
+  sessions remain the stronger path for a phone that browses more than one file.
+- `share` starts a detached `serve` (state in `.dev/audio-share.json`, 0600) and
+  reuses it until the tunnel TTL; `serve` remains available for a foreground
+  run. `pair` uses loopback-only `/control/*` endpoints guarded by an HMAC of
+  the pairing secret.
+- The default `tailscale-serve` provider uses HTTP on port 80 inside the
+  tailnet, because HTTPS Serve requires enabling it for the tailnet first
+  (otherwise `tailscale serve --https=443` hangs on an authorization link).
+  WireGuard still encrypts tailnet traffic. Use `--tunnel tailscale-https` once
+  Serve HTTPS is enabled. Cleanup turns off the root serve for that scheme
+  (`tailscale serve --http=80 off` or `--https=443 off`); do not run it on a
+  host that uses Serve for something else, or use `--tunnel-cmd` with your own
+  path-specific setup.
+- Per-source pairing attempt limiting sees loopback when a tunnel forwards the
+  connection, so it is a local backstop rather than a true client-IP limit.
+- Tests live in `tests/test_share.py` (`python3 -m unittest discover -s tests`):
+  token expiry/tamper/revocation, traversal and symlink escape, Range, pairing
+  and rate limit, control auth, and a fake tunnel command/cleanup.
 
 ## Goal
 
@@ -130,12 +168,14 @@ Adopts OpenCode's shapes where they are sound, adds the per-device layer our
    `<exp>.<base64url(HMAC-SHA256(HMAC-SHA256(server_secret, "audioq-session-v1"), device_id + ":" + exp))>`,
    TTL 15 min. Verification is stateless, and a deleted device row invalidates
    its tokens immediately.
-6. File requests use `GET /a/<name>?t=<token>`. Tokens are reusable within the
-   15-minute TTL (range requests), and die with the device, the secret, or the
-   tunnel.
-7. Files are served only when `<name>` matches `^reply-[A-Za-z0-9._-]+\.wav$`
-   and resolves inside `output.directory` (no traversal, no symlink escape).
-   No listing; unknown names and bad tokens both return 404.
+6. Copied links use `GET /p/<name>?t=<token>` (the player page); its audio
+   element and `Download` button use `GET /a/<name>?t=<token>` (direct file,
+   `dl=1` for attachment). Tokens are reusable within the 15-minute TTL (range
+   requests), and die with the device, the secret, or the tunnel.
+7. Files are served only when `<name>` matches
+   `^reply-[A-Za-z0-9._-]+\.(wav|mp3|m4a)$` and resolves inside
+   `output.directory` (no traversal, no symlink escape). No listing; unknown
+   names and bad tokens both return 404.
 
 ### Storage
 
@@ -255,7 +295,7 @@ keep their current behaviour when no tunnel is in use.
 
 | Phase | Work | Files | Done when |
 |---|---|---|---|
-| 1 | Local HTTP server: `GET`/`HEAD` only, `Range`, name whitelist `^reply-[A-Za-z0-9._-]+\.wav$`, resolves inside `output.directory`, cover 404 for everything else, binds `127.0.0.1` | `audioq.py` (or new `share.py`) | `curl` fetches a reply, `/` and `../etc/passwd` both 404, range requests resume |
+| 1 | Local HTTP server: `GET`/`HEAD` only, `Range`, name whitelist `^reply-[A-Za-z0-9._-]+\.(wav\|mp3\|m4a)$`, resolves inside `output.directory`, cover 404 for everything else, binds `127.0.0.1`; `/p/` player page | `share.py` | `curl` fetches a reply, `/` and `../etc/passwd` both 404, range requests resume |
 | 2 | Device registry + pairing: hashed codes, 300 s TTL, burn on success, per-source attempt limit; `pair`, `devices`, `revoke`; `.dev/audio-pairing.json` mode 0600, secret beside it | `audioq.py` | second redeem of a code fails; revoked device's token stops working before its TTL |
 | 3 | Session tokens: signed `<exp>.<hmac>` with device id, 15 min; `POST /session`; token accepted only for its device | `audioq.py` | tampered token rejected; expired token rejected; other device's token rejected |
 | 4 | Tunnel control: `--tunnel opentunnel\|tailscale\|none`, spawn, wait for the route, print URL, kill and `route remove` on exit or `--ttl` | `audioq.py` | process exit leaves no live route; URL dies with it |

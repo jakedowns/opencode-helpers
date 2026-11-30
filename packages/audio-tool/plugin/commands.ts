@@ -32,6 +32,13 @@ export const VOICE_PALETTE: VoicePaletteCommand[] = [
     clients: ["gui", "tui"],
   },
   {
+    id: "jump",
+    title: "Voice: jump to the speaking session",
+    keywords: "focus open tab speaker current latest session",
+    input: "jump",
+    clients: ["gui"],
+  },
+  {
     id: "status",
     title: "Voice: show auto-speak status",
     keywords: "mute muted state",

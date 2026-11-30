@@ -8,6 +8,8 @@ voice data is fetched on demand, and nothing generated is committed.
 
 ```
 audioq.py        client + drainer (say / enqueue / list / status / clear / drain)
+share.py         private file server, pairing, tokens, tunnel control
+tests/           stdlib tests for share.py
 piperd.py        resident daemon; paths resolve relative to this directory
 piper/           fetched by ./fetch.sh — pinned Linux binary (2023.11.14-2 build)
 piper-macos/     fetched by ./fetch-macos.sh — macOS binary/launcher (git-ignored)
@@ -15,7 +17,7 @@ voices/          fetched by ./fetch.sh — voice.onnx (en_US-lessac-medium, shar
 audio-replies/   generated at runtime; never committed
 AGENTS.md        agent usage: enable audio mode, per-reply workflow, queue rules
 audiomode.example.jsonc   template for ./.dev/audiomode.jsonc (git-ignored copy)
-docs/remote-audio-pairing.md  away profile over a tunnel: pairing, QR, back-port plan
+docs/remote-audio-pairing.md  away profile over a tunnel: pairing, tokens, implementation notes
 docs/mac-host-plan.md    Mac host mode: local piper, per-machine queue, runtime switch
 SHA256SUMS       hashes the fetch verifies (macOS archives documented in comments)
 fetch.sh         downloads the Linux binary and default voice, then verifies

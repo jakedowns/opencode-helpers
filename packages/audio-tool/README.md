@@ -34,9 +34,11 @@ linux-piper-helper/
   voices/                  *.onnx and *.onnx.json, one pair per voice
   piperd.py                resident-model daemon (json-input, unix socket)
   audioq.py                atomic reply queue + the single drainer that plays it
+  share.py                 private file server, pairing, tokens, tunnel control
+  tests/test_share.py      stdlib tests for whitelist/range/pairing/tunnel
   AGENTS.md                how an agent uses this repo (config, workflow, queue rules)
   audiomode.example.jsonc  template for ./.dev/audiomode.jsonc (git-ignored copy)
-  docs/remote-audio-pairing.md  away profile: pairing, tunnel, back-port plan
+  docs/remote-audio-pairing.md  away profile: pairing, tokens, tunnel, implementation notes
   plugin/PROPOSAL.md       proposal: assistant-voice-opencode-plugin v0.0.1 (MVP)
   plugin/index.ts          server part: voice_speak tool, auto-speak hook, RPC, /voice
   plugin/src/              client sources: TUI panel + GUI commands/panel
@@ -208,7 +210,42 @@ here; Tailscale fallback), `toolchain`, `synthesis`, `output` (durable
 `directory` plus the ephemeral `runtime_queue`), `reply_format`, `script_style`,
 `fallbacks`, `playback`, `streaming`, `daemon`, `gotchas`, `preferences_log` —
 are instructions for the agent, not settings the code validates. The remote
-half is specified in `docs/remote-audio-pairing.md` and is not implemented yet.
+half is implemented by `share.py`; see `docs/remote-audio-pairing.md`.
+
+### Remote sharing
+
+`share.py` serves only `reply-*.wav|mp3|m4a` files from `output.directory`,
+over a loopback HTTP server with byte ranges, no directory listing, and 404 for
+everything else. A copied link carries a short-lived file-scoped token; paired
+devices get 15-minute session tokens. Nothing is uploaded. The copied URL is a
+small `/p/` player page with an embedded audio element; its **Download** button
+points at the direct file (`/a/...`, attachment). Existing WAVs with an m4a
+sibling share the m4a.
+
+```sh
+# print an expiring player link for one reply (starts a detached server if needed)
+python3 audioq.py share /media/share/tmp/audio/opencode-audio-tool/reply-topic.m4a
+
+# debug: build the link on 127.0.0.1 instead of the tunnel hostname
+python3 audioq.py share /media/share/tmp/audio/opencode-audio-tool/reply-topic.m4a --loopback-links
+
+# keep a server (and tunnel) in the foreground
+python3 audioq.py serve --tunnel opentunnel --ttl-minutes 30
+
+# pair a phone: single-use code, QR, 5-minute TTL
+python3 audioq.py pair
+
+python3 audioq.py devices
+python3 audioq.py revoke dev_...
+```
+
+The default provider is `opentunnel` with a `tailscale-serve` fallback; use
+`--tunnel none` for loopback-only testing or `--tunnel-cmd CMD` for a custom
+one-shot tunnel command. `tailscale-serve` uses HTTP on port 80 inside the
+tailnet (no HTTPS Serve enrollment needed); `tailscale-https` uses 443 once
+Serve HTTPS is enabled. State is `.dev/audio-pairing.json` and
+`.dev/audio-pairing.secret` (0600). On macOS, pass `--output-dir` with the
+local mapping of `output.directory` if `/media/share` is not mounted.
 
 Overrides, per call:
 

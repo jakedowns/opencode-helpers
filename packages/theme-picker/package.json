@@ -1,0 +1,33 @@
+{
+  "name": "@jakedowns/opencode-theme-picker",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Cycle, preview and edit OpenCode themes: next/prev keys, a grid panel, and a theme editor",
+  "exports": {
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.ts",
+    "./preview": "./preview/index.html"
+  },
+  "files": [
+    "src",
+    "preview",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "preview": "node --experimental-strip-types preview/build.ts"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.4.2"
+  },
+  "devDependencies": {
+    "solid-js": "^1.9.0"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  }
+}

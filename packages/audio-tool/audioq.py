@@ -457,7 +457,8 @@ def _file_lock(path):
 # Enqueue
 # ---------------------------------------------------------------------------
 
-def enqueue(text, queue_dir=None, dedupe=0.0, sock_path=None, timeout=30.0):
+def enqueue(text, queue_dir=None, dedupe=0.0, sock_path=None, timeout=30.0,
+            front=False):
     queue_dir = ensure_queue(resolve_queue_dir(queue_dir))
     sock_path = resolve_socket(sock_path) if sock_path is not None else resolve_socket()
     norm = normalise_text(text)
@@ -475,7 +476,9 @@ def enqueue(text, queue_dir=None, dedupe=0.0, sock_path=None, timeout=30.0):
                                         timeout=timeout)
 
     def place():
-        item_id = f"{time.time_ns():020d}-{os.getpid()}-{secrets.token_hex(3)}"
+        # A front item's "!" sorts before any digit, so the drainer plays it
+        # before what is already queued; front items keep their own FIFO order.
+        item_id = ("!" if front else "") + f"{time.time_ns():020d}-{os.getpid()}-{secrets.token_hex(3)}"
         final = os.path.join(queue_dir, item_id + ".wav")
         sidecar = os.path.join(queue_dir, item_id + ".json")
         data = {
@@ -567,9 +570,29 @@ def queue_status(queue_dir=None, sock_path=None):
     }
 
 
-def clear_queue(queue_dir=None, failed=False, played=False):
+def clear_queue(queue_dir=None, failed=False, played=False, queued=False):
     queue_dir = resolve_queue_dir(queue_dir)
     removed = {}
+    if queued:
+        # Remove items waiting to play. The current item lives in playing/ and
+        # is deliberately left alone; clear --failed/--played handles history.
+        n = 0
+        try:
+            entries = list(os.scandir(queue_dir))
+        except FileNotFoundError:
+            entries = []
+        for entry in entries:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            if not entry.name.endswith(".wav") or entry.name.startswith("."):
+                continue
+            try:
+                os.unlink(entry.path)
+                n += 1
+                _safe_unlink(sidecar_path(entry.path))
+            except OSError:
+                pass
+        removed["queued"] = n
     for sub, enabled in (("failed", failed), ("played", played)):
         if not enabled:
             continue
@@ -911,6 +934,10 @@ def _play(queue_dir, wav, player, dry_run=False):
                         paused_at = None
                     except OSError:
                         pass
+                elif action == "next":
+                    # Skip: stop this item; drain() advances to the next one.
+                    _stop_player(proc)
+                    return 0, "next"
                 elif action in ("seek", "rate"):
                     was_paused = paused_at is not None
                     if action == "seek":
@@ -1051,7 +1078,10 @@ def drain(queue_dir=None, player=None, once=False, dry_run=False, stop_event=Non
                         rc, err = _play(queue_dir,
                                         os.path.join(queue_dir, "playing", name),
                                         player)
-                        if rc == 0:
+                        if rc == 0 and err == "next":
+                            _log(queue_dir, f"skipped {item_id}")
+                            _finish(queue_dir, name, "played")
+                        elif rc == 0:
                             _log(queue_dir, f"played {item_id}")
                             _finish(queue_dir, name, "played")
                         else:
@@ -1079,7 +1109,8 @@ def drain(queue_dir=None, player=None, once=False, dry_run=False, stop_event=Non
         os.close(lock_fd)
 
 
-def enqueue_file(path, queue_dir=None, text="", dedupe=0.0, gen=0.0, session=None):
+def enqueue_file(path, queue_dir=None, text="", dedupe=0.0, gen=0.0, session=None,
+                 session_id=None, front=False):
     """Queue an existing WAV without moving or copying its original.
 
     The queue entry is a hardlink where the filesystem allows it, so the
@@ -1098,7 +1129,7 @@ def enqueue_file(path, queue_dir=None, text="", dedupe=0.0, gen=0.0, session=Non
         if found:
             return _deduped_result(found)
 
-    item_id = f"{time.time_ns():020d}-{os.getpid()}-{secrets.token_hex(3)}"
+    item_id = ("!" if front else "") + f"{time.time_ns():020d}-{os.getpid()}-{secrets.token_hex(3)}"
     final = os.path.join(queue_dir, item_id + ".wav")
     tmp = final + ".part"
     try:
@@ -1119,6 +1150,7 @@ def enqueue_file(path, queue_dir=None, text="", dedupe=0.0, gen=0.0, session=Non
         "via": via,
         "source": src,
         "session": session or "",
+        "sessionID": session_id or "",
     }
     _write_json_atomic(sidecar, data)
     try:
@@ -1172,6 +1204,7 @@ def _cmd_say(args):
         queue_dir=args.queue_dir,
         dedupe=args.dedupe,
         sock_path=args.socket,
+        front=getattr(args, "front", False),
     )
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
     return 0
@@ -1180,7 +1213,9 @@ def _cmd_say(args):
 def _cmd_enqueue(args):
     result = enqueue_file(args.path, queue_dir=args.queue_dir,
                           text=args.text or "", dedupe=args.dedupe,
-                          session=getattr(args, "session", None))
+                          session=getattr(args, "session", None),
+                          session_id=getattr(args, "session_id", None),
+                          front=getattr(args, "front", False))
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
     return 0
 
@@ -1198,15 +1233,27 @@ def _cmd_status(args):
 
 
 def _cmd_clear(args):
-    if not (args.failed or args.played):
-        raise SystemExit("audioq: clear requires --failed and/or --played")
-    removed = clear_queue(args.queue_dir, failed=args.failed, played=args.played)
+    if not (args.failed or args.played or args.queued):
+        raise SystemExit("audioq: clear requires --queued, --failed and/or --played")
+    removed = clear_queue(
+        args.queue_dir,
+        failed=args.failed,
+        played=args.played,
+        queued=args.queued,
+    )
     print(json.dumps({"cleared": removed}, separators=(",", ":")))
     return 0
 
 
 def _cmd_drain(args):
     return drain(args.queue_dir, args.player, once=args.once, dry_run=args.dry_run)
+
+
+def _cmd_share(args):
+    """Delegate to share.py so its richer parser lives in one place."""
+    from share import main as share_main
+
+    return share_main([args.share_command] + list(args.share_args))
 
 
 def build_parser():
@@ -1233,6 +1280,8 @@ def build_parser():
                      help="JSONC reply config (default: $AUDIOQ_CONFIG or ./.dev/audiomode.jsonc)")
     say.add_argument("--dry-run", action="store_true",
                      help="print the text that would be spoken and exit")
+    say.add_argument("--front", action="store_true",
+                     help="play before anything already queued")
     _add_queue_arg(say)
     say.set_defaults(func=_cmd_say)
 
@@ -1241,7 +1290,11 @@ def build_parser():
     enq.add_argument("--text", default="", help="transcript for the sidecar")
     enq.add_argument("--session", default=None,
                      help="speaking session title, stored in the sidecar")
+    enq.add_argument("--session-id", default=None, dest="session_id",
+                     help="speaking session id, stored in the sidecar")
     enq.add_argument("--dedupe", type=float, default=0.0, metavar="SECONDS")
+    enq.add_argument("--front", action="store_true",
+                     help="play before anything already queued")
     _add_queue_arg(enq)
     enq.set_defaults(func=_cmd_enqueue)
 
@@ -1255,7 +1308,8 @@ def build_parser():
     _add_queue_arg(status)
     status.set_defaults(func=_cmd_status)
 
-    clear = sub.add_parser("clear", help="remove failed or played items")
+    clear = sub.add_parser("clear", help="remove queued, failed, or played items")
+    clear.add_argument("--queued", action="store_true", help="remove items waiting to play")
     clear.add_argument("--failed", action="store_true", help="remove failed/")
     clear.add_argument("--played", action="store_true", help="remove played/")
     _add_queue_arg(clear)
@@ -1268,10 +1322,30 @@ def build_parser():
                     help="player command (default: $AUDIOQ_PLAYER or 'aplay -q')")
     _add_queue_arg(dr)
     dr.set_defaults(func=_cmd_drain)
+
+    # Remote sharing lives in share.py.  REMAINDER keeps its flags intact
+    # (`audioq.py share --help` delegates to the real parser).
+    for name, help_text in (
+        ("serve", "run the local reply server, with an optional tunnel"),
+        ("share", "print an expiring link for one reply file"),
+        ("pair", "issue a single-use pairing code and wait for use"),
+        ("devices", "list paired devices"),
+        ("revoke", "revoke a paired device"),
+    ):
+        share = sub.add_parser(name, help=help_text, add_help=False)
+        share.add_argument("share_args", nargs=argparse.REMAINDER)
+        share.set_defaults(func=_cmd_share, share_command=name)
     return parser
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # The sharing commands own their parser (including --help).  Delegating
+    # before argparse keeps optionals such as `share --help` intact.
+    if argv and argv[0] in {"serve", "share", "pair", "devices", "revoke"}:
+        from share import main as share_main
+
+        return share_main(argv)
     args = build_parser().parse_args(argv)
     return args.func(args)
 

@@ -74,7 +74,8 @@ The GUI part contributes:
 - a **Voice** group in the desktop command palette and the composer `/` menu
   (`/voice` with `open`, `status`, `mute|unmute [session|project|global]`);
 - an **Audio** tab in a session's side panel (recent replies, duration, age,
-  mute toggles);
+  mute toggles), with per-reply **replay**, **copy private link**, **open
+  private link**, and **delete** buttons;
 - an **Audio** launcher on the side panel's New tab page;
 - RPC (`./rpc`) so the window can read state and toggle mutes without touching
   the filesystem.
@@ -89,11 +90,14 @@ the client-side parts are disabled.
 | `auto` (default) | anywhere | Linux with an executable `piper/piper`, or macOS with `piper-macos/piper` (or `piperBin` / `PIPER_BIN`) → `host`; everything else → `client` |
 | `host` | the machine with piper | synthesises, enqueues, plays; watches `.voice-requests/`; publishes stats every 2 s |
 | `client` | a machine sharing the folder (e.g. the Mac) | never runs piper; writes request files and reads the host's stats from the shared state |
-| `remote` | any machine without a shared folder | refuses; the tunnel design in `docs/remote-audio-pairing.md` is not built yet |
+| `remote` | any machine without a shared folder | auto-speak still refuses; per-reply **copy/open link** uses `share.py` and the configured tunnel (`docs/remote-audio-pairing.md`) |
 
 `auto` checks the file header instead of running piper: a Linux ELF is not
 accepted on macOS, so the shared `piper/` copy does not make a Mac a host by
-accident. The effective mode and its origin (`option`, `override`, `auto`) are
+accident. When a host's default audio sink is muted (or at zero volume),
+auto-speak still synthesises, transcodes and indexes the reply, but skips
+enqueueing, so nothing auto-plays; manual **replay** and **repeat** still work.
+Panel/session/project/global mutes continue to silence generation entirely. The effective mode and its origin (`option`, `override`, `auto`) are
 shown in the desktop audio panel, where **Run as host on this machine** flips
 between host and client without restarting the plugin. The override is stored
 per hostname in `.mode-override.json` (the plugin root is shared, so each
@@ -164,16 +168,17 @@ back to the release archive only with `PIPER_MACOS_RELEASE=1`. The pip wheel has
 no `--json-input`; `piperd.py` detects that and serves the same socket with one
 piper process per request.
 
-Host mode on the Mac then works like the VM: `voice_speak` writes a WAV under
-`output.directory`, enqueues it in the per-machine queue
+Host mode on the Mac then works like the VM: `voice_speak` writes a durable m4a
+under `output.directory`, enqueues a WAV hardlink in the per-machine queue
 (`/tmp/opencode/audio-replies/queue`), and the drainer plays it with `afplay`.
 `output.directory` and the cache root are canonical `/media/share/...` paths in
 the shared index, but bytes are written under `<sharedRoot>/tmp/audio/...`.
 
 Prerequisites: `python3` (Xcode Command Line Tools are enough; install with
 `xcode-select --install` if `python3 -c 'import wave'` fails) and `afplay`
-(built in). For the away profile, install `ffmpeg` (`brew install ffmpeg`) or
-point `output.ffmpeg` at a static build; home keeps the WAV and needs neither.
+(built in). Install `ffmpeg` (`brew install ffmpeg`) or point
+`output.ffmpeg` at a static build: every durable reply is transcoded to m4a by
+default, even in host/home mode. The queue still plays a WAV.
 
 ## Options
 
@@ -189,6 +194,7 @@ point `output.ffmpeg` at a static build; home keeps the WAV and needs neither.
 | `maxChars` | `2000` | split longer replies into sequential chunks (sentence boundaries first) |
 | `emptyNotice` | `{session} here: my last message was untranscribable, check the app` | spoken when sanitising removes everything |
 | `autoUnmute` | `false` | on host start, unmute the default sink (and lift it off zero) when it would play silently |
+| `debugLoopback` | `false` | start the panel's **Debug: loopback links** toggle on; copied links use `http://127.0.0.1:<port>` instead of the tunnel hostname, so they can be tested on the host |
 
 ## What works
 
@@ -335,22 +341,23 @@ and `lessac-low.onnx` (2.916 s) differed.
 
 ## Format and retention
 
-`output.format: "auto"` means **no encoding on the golden path**: a `home`
-profile keeps the WAV that piper wrote, links it, and never invokes ffmpeg. Only
-an `away` profile (sharing a link with another device) encodes, using
-`output.link_format` — **m4a/AAC 96k** by default, because iOS Safari will not
-play a bare WAV and AAC is ~30–40% smaller than MP3 at equal quality. MP3 stays
-available as `link_format`; explicit `format: "wav" | "mp3" | "m4a"` overrides
-`auto`. If the encoder fails, the plugin logs and links the WAV instead.
+`output.format: "auto"` now means **m4a on every generation**: piper writes a
+WAV, `audioq.py enqueue` takes its hardlink/copy for playback, then the plugin
+transcodes the durable file to `output.link_format` (**m4a/AAC 96k** by
+default) and unlinks the intermediate WAV. The queue keeps a WAV only until it
+plays, so the durable library does not accumulate WAVs. iOS Safari will not
+play a bare WAV, and AAC is ~30–40% smaller than MP3 at equal quality. MP3
+stays available as `link_format`; explicit `format: "wav" | "mp3" | "m4a"`
+overrides `auto`. If the encoder fails, the plugin logs and keeps the WAV.
 
 Measured on one 3.7 s reply: WAV 163 KB, m4a 47 KB (AAC 103 kbps). AAC encoding
 uses more CPU than libmp3lame, but for a minute of speech it is under a second
-here — and only `away` links pay it.
+here, and the WAV is deleted immediately after.
 
 ```jsonc
 "output": {
-  "format": "auto",             // auto: home=wav, away=link_format
-  "link_format": "m4a",         // or "mp3"
+  "format": "auto",             // auto: durable m4a (queue keeps WAV)
+  "link_format": "m4a",         // or "mp3"; used by auto
   "link_bitrate": "96k",
   "ffmpeg": "/media/share/tmp/tools/ffmpeg/ffmpeg",
   "retention": {

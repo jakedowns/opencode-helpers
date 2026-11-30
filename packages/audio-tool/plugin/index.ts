@@ -37,8 +37,11 @@ import {
   readClientPlayback,
   writeClientPlayback,
   readModeOverride,
+  readModeOverrideFor,
   writeModeOverride,
+  writeModeOverrideFor,
   setHostHeartbeat,
+  clearHostHeartbeat,
   clearLog,
   setPlayback,
   setMute,
@@ -47,9 +50,11 @@ import {
   setGenerating,
   setLastAction,
   setSidebar,
+  setRecapDelivery,
   recordVoiceEvent,
   type ModeOverride,
   type Playback,
+  type RecapDelivery,
   type VoiceStats,
 } from "./state.ts"
 import { Voice } from "./rpc.ts"
@@ -566,7 +571,7 @@ type LocalPlayer = {
 
 let localPlayer: LocalPlayer | null = null
 let localControl:
-  | ((action: "pause" | "resume" | "seek" | "stop", position?: number) => void)
+  | ((action: "pause" | "resume" | "seek" | "stop" | "next", position?: number) => void)
   | null = null
 
 /** Cut a PCM WAV at `startSeconds` so seeking needs no external player. */
@@ -728,7 +733,7 @@ function startClientPlayback(ctx: any, root: string, opts: Options): () => void 
   }
 
   const control = (
-    action: "pause" | "resume" | "seek" | "rate" | "stop",
+    action: "pause" | "resume" | "seek" | "rate" | "stop" | "next",
     position?: number,
     rate?: number,
   ) => {
@@ -755,7 +760,7 @@ function startClientPlayback(ctx: any, root: string, opts: Options): () => void 
       p.pausedAt = undefined
       return
     }
-    if (action === "stop") {
+    if (action === "stop" || action === "next") {
       try {
         p.child.kill("SIGCONT")
         p.child.kill("SIGTERM")
@@ -1066,6 +1071,8 @@ async function speakDurable(
     voice?: string
     /** Synthesise/transcode/index, but never enqueue for local playback. */
     noPlayback?: boolean
+    /** Play before anything already queued (a question outranks a recap). */
+    front?: boolean
   } = {},
 ): Promise<SpeakResult> {
   activeSpeak += 1
@@ -1148,6 +1155,22 @@ async function speakSummary(
 
 function queueDirectory(): string {
   return queueDirPath
+}
+
+/** Remove items waiting to play; the current item in playing/ is untouched. */
+async function clearPendingQueue(root: string, cwd: string): Promise<number> {
+  const result = await run(
+    "python3",
+    [path.join(root, "audioq.py"), "clear", "--queued", "--queue-dir", queueDirPath],
+    { cwd, timeoutMs: 15_000 },
+  )
+  if (result.code !== 0) {
+    const lines = result.stderr.trim().split("\n").filter(Boolean)
+    throw new Error(lines.pop() || `clear queue exited ${result.code}`)
+  }
+  const line = result.stdout.trim().split("\n").filter(Boolean).pop() || "{}"
+  const payload = JSON.parse(line) as { cleared?: { queued?: number } }
+  return Number(payload.cleared?.queued ?? 0)
 }
 
 /** The host drainer publishes `<queue>/.playing.json` every 0.5 s. */
@@ -1308,6 +1331,8 @@ async function speakDurableInner(
     title?: string | null
     voice?: string
     noPlayback?: boolean
+    /** Enqueue with --front: the drainer plays it before what is already queued. */
+    front?: boolean
   } = {},
 ): Promise<SpeakResult> {
   const sessionArgs: string[] = []
@@ -1367,6 +1392,8 @@ async function speakDurableInner(
   const audioSeconds = wavDuration(outFile)
   const enqueueArgs = [path.join(root, "audioq.py"), "enqueue", outFile, "--text", spoken]
   if (resolvedTitle) enqueueArgs.push("--session", resolvedTitle)
+  if (opts.sessionID) enqueueArgs.push("--session-id", opts.sessionID)
+  if (opts.front) enqueueArgs.push("--front")
   let enq = skipEnqueue
     ? { code: 0, stdout: JSON.stringify({ seconds: Number(audioSeconds.toFixed(3)) }), stderr: "" }
     : await run("python3", enqueueArgs, { cwd })
@@ -1611,19 +1638,41 @@ async function audioStatus(): Promise<AudioStatus> {
   return value
 }
 
-function playingSession(queueDir: string): string | null {
+/**
+ * The sidecar that `_claim` moved into `playing/`. `session` is the display
+ * title; `sessionID` is the OpenCode id (older sidecars predate the field).
+ */
+function playingSession(queueDir: string): { session?: string; sessionID?: string } | null {
   try {
     const folder = path.join(queueDir, "playing")
     const sidecar = readdirSync(folder).find((name) => name.endsWith(".json"))
     if (!sidecar) return null
-    const data = JSON.parse(readFileSync(path.join(folder, sidecar), "utf8")) as { session?: string }
-    return typeof data.session === "string" && data.session ? data.session : null
+    const data = JSON.parse(readFileSync(path.join(folder, sidecar), "utf8")) as {
+      session?: string
+      sessionID?: string
+    }
+    const session = typeof data.session === "string" && data.session ? data.session : undefined
+    // Old sidecars have no id; a title that already looks like one is the only safe fallback.
+    const rawID = typeof data.sessionID === "string" && data.sessionID ? data.sessionID : undefined
+    const sessionID =
+      rawID && /^ses/.test(rawID) ? rawID : session && /^ses/.test(session) ? session : undefined
+    if (!session && !sessionID) return null
+    return {
+      ...(session ? { session } : {}),
+      ...(sessionID ? { sessionID } : {}),
+    }
   } catch {
     return null
   }
 }
 
-function queueCounts(): { queued: number; playing: number; failed: number; playingSession?: string } {
+function queueCounts(): {
+  queued: number
+  playing: number
+  failed: number
+  playingSession?: string
+  playingSessionID?: string
+} {
   const dir = queueDirPath
   const count = (sub: string): number => {
     try {
@@ -1632,13 +1681,20 @@ function queueCounts(): { queued: number; playing: number; failed: number; playi
       return 0
     }
   }
-  const result: { queued: number; playing: number; failed: number; playingSession?: string } = {
+  const result: {
+    queued: number
+    playing: number
+    failed: number
+    playingSession?: string
+    playingSessionID?: string
+  } = {
     queued: count(""),
     playing: count("playing"),
     failed: count("failed"),
   }
-  const session = playingSession(dir)
-  if (session) result.playingSession = session
+  const speaker = playingSession(dir)
+  if (speaker?.session) result.playingSession = speaker.session
+  if (speaker?.sessionID) result.playingSessionID = speaker.sessionID
   return result
 }
 
@@ -1689,7 +1745,13 @@ async function voiceState(
   const state = readState(root)
   let cache: { at: number; files: number; bytes: number }
   let audio: AudioStatus
-  let queue: { queued: number; playing: number; failed: number }
+  let queue: {
+    queued: number
+    playing: number
+    failed: number
+    playingSession?: string
+    playingSessionID?: string
+  }
   if (mode === "client") {
     // The client shares the folder but not the queue or the sound device: read
     // the host's published stats instead of measuring local zeroes.
@@ -1701,6 +1763,9 @@ async function voiceState(
           playing: state.queue.playing,
           failed: state.queue.failed,
           ...(state.queue.playingSession ? { playingSession: state.queue.playingSession } : {}),
+          ...(state.queue.playingSessionID
+            ? { playingSessionID: state.queue.playingSessionID }
+            : {}),
         }
       : { queued: 0, playing: 0, failed: 0 }
   } else {
@@ -1713,12 +1778,13 @@ async function voiceState(
   // Optional fields must be absent, not null: RPC validates the encoded JSON,
   // and `undefined` becomes `null`, which fails the declared type.
   const entries = readIndex(root).map((entry) => {
-    const row: { path: string; at: number; seconds?: number; session?: string; child?: boolean } = {
+    const row: { path: string; at: number; seconds?: number; session?: string; sessionID?: string; child?: boolean } = {
       path: entry.path,
       at: entry.at,
     }
     if (typeof entry.seconds === "number") row.seconds = entry.seconds
     if (typeof entry.session === "string" && entry.session) row.session = entry.session
+    if (typeof entry.sessionID === "string" && entry.sessionID) row.sessionID = entry.sessionID
     if (entry.child === true) row.child = true
     return row
   })
@@ -1726,6 +1792,7 @@ async function voiceState(
     entries: typeof entries
     mutes: ReturnType<typeof resolveMutes>
     sidebar: boolean
+    recapDelivery: RecapDelivery
     mode: ResolvedMode
     modeSource: "option" | "override" | "auto"
     modeOverride: ModeOverride
@@ -1736,10 +1803,16 @@ async function voiceState(
     statsAgeMs: number
     cache: { files: number; bytes: number }
     audio: AudioStatus
-    queue: { queued: number; playing: number; failed: number }
+    queue: {
+      queued: number
+      playing: number
+      failed: number
+      playingSession?: string
+      playingSessionID?: string
+    }
     generating: number
     stats?: VoiceStats
-    lastSpeaker?: { at: number; session: string }
+    lastSpeaker?: { at: number; session: string; sessionID?: string }
     lastAction?: { at: number; kind: string; status: string; detail?: string }
     log: Array<{ at: string; kind: string; status: string; detail?: string }>
     clientPlayback?: { at: number; enabled: boolean }
@@ -1752,6 +1825,7 @@ async function voiceState(
     entries,
     mutes: resolveMutes(state, directory, sessionID),
     sidebar: state.sidebar,
+    recapDelivery: state.recapDelivery,
     mode,
     modeSource: modeOrigin,
     modeOverride: readModeOverride(root),
@@ -1817,6 +1891,7 @@ function writeRequest(
   sessionID?: string,
   sessionTitle?: string | null,
   child = false,
+  front = false,
 ): RequestResult {
   const dir = path.join(root, ".voice-requests")
   mkdirSync(dir, { recursive: true })
@@ -1825,7 +1900,7 @@ function writeRequest(
   const tmp = `${file}.part`
   writeFileSync(
     tmp,
-    `${JSON.stringify({ id, text, sessionID, sessionTitle, child, created_at: Date.now() })}\n`,
+    `${JSON.stringify({ id, text, sessionID, sessionTitle, child, created_at: Date.now(), ...(front ? { front: true } : {}) })}\n`,
   )
   renameSync(tmp, file)
   return { requested: true, id }
@@ -1887,6 +1962,17 @@ function startRequestWatcher(root: string, location: string): () => void {
             action?: string
             position?: number
             rate?: number
+            front?: boolean
+          }
+          if (request.kind === "clearQueue") {
+            const removed = await clearPendingQueue(root, location)
+            try {
+              unlinkSync(claim)
+            } catch {
+              /* sweep will clean it */
+            }
+            log(`clear queue request served (${removed})`)
+            continue
           }
           if (request.kind === "purge") {
             const days = typeof request.days === "number" ? request.days : undefined
@@ -1924,7 +2010,8 @@ function startRequestWatcher(root: string, location: string): () => void {
               request.action === "pause" ||
               request.action === "resume" ||
               request.action === "seek" ||
-              request.action === "rate"
+              request.action === "rate" ||
+              request.action === "next"
                 ? request.action
                 : undefined
             if (action) {
@@ -1965,6 +2052,7 @@ function startRequestWatcher(root: string, location: string): () => void {
           const result = await speakDurable(root, location, text, {
             sessionID: request.sessionID,
             title: request.sessionTitle ?? null,
+            front: request.front === true,
           })
           recordIndex(root, {
             path: String(result.path),
@@ -1972,6 +2060,7 @@ function startRequestWatcher(root: string, location: string): () => void {
             at: Date.now(),
             via: "request",
             session: request.sessionTitle ?? result.title ?? undefined,
+            sessionID: request.sessionID,
             child: request.child === true,
           })
           try {
@@ -2082,6 +2171,22 @@ export default Plugin.define({
       const statsTimer = setInterval(refreshStats, 2_000)
       stops.push(() => clearInterval(statsTimer))
 
+      // Another machine's Fix writes this machine's entry in the shared
+      // override file. A running host never re-read it, so the "also host"
+      // warning stayed until OpenCode restarted; check it here so the switch
+      // lands in a couple of seconds instead.
+      let overrideSeen = readModeOverride(root).at
+      const overrideTimer = setInterval(() => {
+        const override = readModeOverride(root)
+        if (override.at === overrideSeen || override.mode === "auto") return
+        overrideSeen = override.at
+        if (override.mode === mode) return
+        log(`override for ${hostname()} is now ${override.mode}; switching`)
+        const switched = applyMode(override.mode, { resetClientCursor: true })
+        if (!switched.ok) log(`override ${override.mode} not applied: ${switched.reason}`)
+      }, 2_000)
+      stops.push(() => clearInterval(overrideTimer))
+
       const retention = retentionFor(startupConfig)
       const sweep = () => {
         void purgeGenerated(root, location, undefined, { recordZero: false, all: true })
@@ -2120,7 +2225,10 @@ export default Plugin.define({
       modeStopper?.()
       modeStopper = undefined
       const previous = mode
-      if (previous === "host" && next !== "host") setPlayback(root, hostname(), null)
+      if (previous === "host" && next !== "host") {
+        setPlayback(root, hostname(), null)
+        clearHostHeartbeat(root, hostname())
+      }
       mode = next
       activeMode = next
       if (next === "host") {
@@ -2210,6 +2318,11 @@ export default Plugin.define({
           const scope = (args.scope ?? "session") as "session" | "project" | "global"
           setMute(root, scope, args.directory ?? location, args.sessionID, args.value === true)
           return await voiceState(root, args.directory ?? location, args.sessionID, mode)
+        },
+        localPath: async (input: unknown) => {
+          const args = (input ?? {}) as { path?: string }
+          if (!args.path) throw new Error("localPath needs a path")
+          return { path: localPath(root, args.path) }
         },
         replay: async (input: unknown) => {
           const args = (input ?? {}) as { directory?: string; sessionID?: string; path?: string }
@@ -2333,10 +2446,21 @@ export default Plugin.define({
           return await voiceState(root, args.directory ?? location, args.sessionID, mode)
         },
         setMode: async (input: unknown) => {
-          const args = (input ?? {}) as { mode?: string; directory?: string; sessionID?: string }
+          const args = (input ?? {}) as { mode?: string; directory?: string; sessionID?: string; machine?: string }
           if (args.mode === "remote") throw new Error("remote mode is specified but not implemented")
           const requested: Mode =
             args.mode === "host" || args.mode === "client" ? args.mode : "auto"
+          // Another machine's entry: this machine keeps running as it is.
+          const other = typeof args.machine === "string" && args.machine && args.machine !== hostname() ? args.machine : null
+          if (other) {
+            writeModeOverrideFor(root, other, requested)
+            const confirmed = readModeOverrideFor(root, other)
+            if (confirmed.mode !== requested) {
+              throw new Error(`couldn't write the override for ${other}: is the shared folder read-only?`)
+            }
+            logAction(root, "mode", "ok", `${requested} for ${other}`)
+            return await voiceState(root, args.directory ?? location, args.sessionID, mode)
+          }
           const previous = readModeOverride(root)
           const next: ResolvedMode =
             requested === "auto" ? resolveMode("auto", root, options, startupConfig) : requested
@@ -2363,6 +2487,30 @@ export default Plugin.define({
           log(`${detail} from .voice-log.jsonl`)
           return await voiceState(root, args.directory ?? location, args.sessionID, mode)
         },
+        clearQueue: async (input: unknown) => {
+          const args = (input ?? {}) as { directory?: string; sessionID?: string }
+          setLastAction(root, "queue", "running", "clearing pending items")
+          try {
+            let removed: number | null = null
+            if (mode === "client") {
+              writeControl(root, { kind: "clearQueue" })
+              await new Promise((resolve) => setTimeout(resolve, 1500))
+            } else {
+              removed = await clearPendingQueue(root, args.directory ?? location)
+            }
+            const detail =
+              removed === null
+                ? "clear requested on the host"
+                : `${removed} item${removed === 1 ? "" : "s"} removed`
+            setLastAction(root, "queue", "ok", detail)
+            logAction(root, "queue", "ok", detail)
+          } catch (error) {
+            setLastAction(root, "queue", "error", String(error))
+            logAction(root, "queue", "error", String(error))
+            throw error
+          }
+          return await voiceState(root, args.directory ?? location, args.sessionID, mode)
+        },
         playback: async (input: unknown) => {
           const args = (input ?? {}) as {
             action?: string
@@ -2375,7 +2523,8 @@ export default Plugin.define({
             args.action === "pause" ||
             args.action === "resume" ||
             args.action === "seek" ||
-            args.action === "rate"
+            args.action === "rate" ||
+            args.action === "next"
               ? args.action
               : "pause"
           const position =
@@ -2481,6 +2630,12 @@ export default Plugin.define({
           setSidebar(root, args.visible === true)
           return await voiceState(root, location, undefined, mode)
         },
+        setRecapDelivery: async (input: unknown) => {
+          const args = (input ?? {}) as { value?: string; directory?: string; sessionID?: string }
+          const value: RecapDelivery = args.value === "sms" || args.value === "host" ? args.value : "push"
+          setRecapDelivery(root, value)
+          return await voiceState(root, args.directory ?? location, args.sessionID, mode)
+        },
       })
     } catch (error) {
       log("rpc registration failed", String(error))
@@ -2532,6 +2687,7 @@ export default Plugin.define({
                 at: Date.now(),
                 via: result.via,
                 session: result.title ?? undefined,
+                sessionID: context?.sessionID,
                 child: Boolean(meta.parentID),
               })
               return { content: JSON.stringify({ ok: true, ...result }) }
@@ -2634,6 +2790,45 @@ export default Plugin.define({
       return () => modeStopper?.()
     }
 
+    /**
+     * A question outranks the turn's recap: speak the first question as soon as
+     * the tool is called, at the front of the queue, so it is heard before a
+     * generic summary of the reply.
+     */
+    const asked = new Set<string>()
+    const speakQuestion = async (sessionID: string, input: unknown) => {
+      const first = (input as { questions?: Array<{ question?: unknown; header?: unknown }> } | null)
+        ?.questions?.[0]
+      const text = String(first?.question ?? first?.header ?? "").trim()
+      if (!text) return
+      const meta = await sessionMeta(ctx, sessionID)
+      if (meta.parentID && !speakSubagents) return
+      const mutes = await readMutes(ctx, root, location, sessionID)
+      if (mutes.global || mutes.project || mutes.session) return
+      if (mode === "remote") return
+      const resolved = await sessionTitle(root, sessionID)
+      if (mode === "client") {
+        const request = writeRequest(root, text, sessionID, resolved, Boolean(meta.parentID), true)
+        log(`requested question ${request.id}`)
+        return
+      }
+      const result = await speakDurable(root, location, text, {
+        sessionID,
+        noPreamble: true,
+        front: true,
+      })
+      recordIndex(root, {
+        path: String(result.path),
+        seconds: result.seconds,
+        at: Date.now(),
+        via: result.via,
+        session: result.title ?? resolved ?? undefined,
+        sessionID,
+        child: Boolean(meta.parentID),
+      })
+      log(`spoke question for ${sessionID}`)
+    }
+
     try {
       await ctx.session.hook("experimental.idle", async (event) => {
         let outcome = "error"
@@ -2715,6 +2910,7 @@ export default Plugin.define({
               at: Date.now(),
               via: result.via,
               session: result.title ?? title,
+              sessionID: event.sessionID,
               child: Boolean(meta.parentID),
             })
             outcome = "noText"
@@ -2735,6 +2931,7 @@ export default Plugin.define({
               at: Date.now(),
               via: result.via,
               session: result.title ?? undefined,
+              sessionID: event.sessionID,
               child: Boolean(meta.parentID),
             })
           }
@@ -2749,6 +2946,21 @@ export default Plugin.define({
       log("auto-speak hook registered")
     } catch (error) {
       log("auto-speak hook failed", String(error))
+    }
+
+    try {
+      await ctx.tool.hook("execute.before", (event) => {
+        if (event.tool !== "question") return
+        const id = String(event.id)
+        if (asked.has(id)) return
+        asked.add(id)
+        void speakQuestion(event.sessionID, event.input).catch((error) =>
+          log("question speak failed", String(error)),
+        )
+      })
+      log("question hook registered")
+    } catch (error) {
+      log("question hook failed", String(error))
     }
 
     return () => modeStopper?.()

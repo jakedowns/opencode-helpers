@@ -11,13 +11,24 @@ import { For, Show, createSignal, onCleanup, onMount } from "solid-js"
 import { Voice } from "../rpc.ts"
 import { VOICE_PALETTE, VOICE_SLASH, parseVoiceInput, voiceSlashName } from "../commands.ts"
 
-type Entry = { path: string; seconds?: number; at: number; session?: string; child?: boolean }
+type Entry = { path: string; seconds?: number; at: number; session?: string; sessionID?: string; child?: boolean }
+type ShareResult = {
+  url: string
+  expiresAt: number
+  baseUrl: string
+  localUrl: string
+  path: string
+  name: string
+  tunnel: string
+  loopback?: boolean
+  serverExpiresAt?: number
+}
 type Mutes = { session: boolean; project: boolean; global: boolean }
 type Purge = { at: number; removed: number; bytes: number }
 type Cache = { at: number; files: number; bytes: number }
 type Audio = { at: number; available: boolean; muted: boolean; volume: number }
-type QueueStats = { queued: number; playing: number; failed: number; playingSession?: string }
-type LastSpeaker = { at: number; session: string }
+type QueueStats = { queued: number; playing: number; failed: number; playingSession?: string; playingSessionID?: string }
+type LastSpeaker = { at: number; session: string; sessionID?: string }
 type VoiceStatsRow = { turns: number; spoken: number; skipped: Record<string, number> }
 type VoiceStats = {
   at: number
@@ -31,6 +42,7 @@ type State = {
   entries: Entry[]
   mutes: Mutes
   sidebar: boolean
+  recapDelivery?: "push" | "sms" | "host"
   version?: string
   mode?: "host" | "client" | "remote"
   modeSource?: "option" | "override" | "auto"
@@ -104,6 +116,11 @@ function AudioPanel(props: { session: Session }) {
   const [clock, setClock] = createSignal(Date.now())
   const [seekValue, setSeekValue] = createSignal<number | null>(null)
   const [rateValue, setRateValue] = createSignal<number | null>(null)
+  const [busyShare, setBusyShare] = createSignal<string | null>(null)
+  const [loopbackLinks, setLoopbackLinks] = createSignal(
+    (ctx.options as { debugLoopback?: boolean } | undefined)?.debugLoopback === true,
+  )
+  const [logOpen, setLogOpen] = createSignal(false)
 
   const fail = (action: string, error: unknown) => {
     ctx.toast.show({
@@ -151,12 +168,168 @@ function AudioPanel(props: { session: Session }) {
       .then((next: unknown) => applyState(next as State))
       .catch((error) => fail("replay", error))
 
+  const copyText = async (text: string) => {
+    try {
+      await ctx.system.copy(text)
+      return
+    } catch {
+      // The web host may not expose the Electron clipboard; fall back to the
+      // browser API. It needs a secure context and, usually, a user gesture.
+      if (globalThis.navigator?.clipboard?.writeText) {
+        await globalThis.navigator.clipboard.writeText(text)
+        return
+      }
+    }
+    throw new Error("the clipboard is unavailable in this window")
+  }
+
+  const logShare = (message: string, detail?: unknown) => {
+    // Deliberately never log the URL or token. The panel Log shows the
+    // server-side `share` result; this console line identifies the client path.
+    console.info(`[voice:share] ${message}`, detail ?? "")
+  }
+
+  const shareLink = async (file: string, action: "copy" | "open") => {
+    if (busyShare()) return
+    setBusyShare(file)
+    const isDesktop = ctx.app?.platform === "desktop"
+    const hasExternal = typeof ctx.system?.openExternal === "function"
+    // A browser blocks window.open after an await. Open the tab while we still
+    // have the click gesture, then point it at the URL when the RPC returns.
+    const pendingTab =
+      action === "open" && (!isDesktop || !hasExternal) && typeof globalThis.open === "function"
+        ? globalThis.open("about:blank", "_blank")
+        : null
+    if (pendingTab) pendingTab.opener = null
+    try {
+      const result = (await ctx.client
+        .rpc(Voice)
+        .share({
+          directory: props.session.directory,
+          sessionID: props.session.id,
+          path: file,
+          loopback: loopbackLinks(),
+        })) as unknown as ShareResult
+      if (!result?.url) throw new Error("the server returned no share link")
+      const expiry = result.expiresAt
+        ? new Date(result.expiresAt * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+        : ""
+      logShare(action, {
+        platform: ctx.app?.platform,
+        external: isDesktop && hasExternal,
+        preopened: Boolean(pendingTab),
+        // baseUrl is safe; result.url contains the token.
+        baseUrl: result.baseUrl,
+        tunnel: result.tunnel,
+        loopback: result.loopback === true,
+      })
+      if (action === "copy") {
+        await copyText(result.url)
+        ctx.toast.show({
+          title: "Link copied",
+          description: result.loopback
+            ? `Loopback debug link is on your clipboard. Expires ${expiry || "soon"}.`
+            : expiry
+              ? `Private reply link is on your clipboard. Expires ${expiry}.`
+              : "Private reply link is on your clipboard.",
+          variant: "success",
+          duration: 5000,
+        })
+      } else if (isDesktop && hasExternal) {
+        try {
+          ctx.system.openExternal(result.url)
+        } catch (error) {
+          logShare("openExternal failed; trying a browser tab", String(error))
+          const opened = globalThis.open?.(result.url, "_blank", "noopener,noreferrer")
+          if (!opened) throw error
+        }
+        ctx.toast.show({
+          title: "Opening private link",
+          description: expiry ? `Expires ${expiry}.` : undefined,
+          variant: "success",
+          duration: 4000,
+        })
+      } else if (pendingTab) {
+        pendingTab.location.href = result.url
+        ctx.toast.show({
+          title: "Opening private link",
+          description: expiry ? `Expires ${expiry}.` : undefined,
+          variant: "success",
+          duration: 4000,
+        })
+      } else {
+        const opened = globalThis.open?.(result.url, "_blank", "noopener,noreferrer")
+        if (!opened) throw new Error("the browser blocked the new tab; use Copy link instead")
+        ctx.toast.show({
+          title: "Opening private link",
+          description: expiry ? `Expires ${expiry}.` : undefined,
+          variant: "success",
+          duration: 4000,
+        })
+      }
+    } catch (error) {
+      if (pendingTab && !pendingTab.closed) pendingTab.close()
+      console.error("[voice:share] failed", {
+        action,
+        platform: ctx.app?.platform,
+        external: isDesktop && hasExternal,
+        error: String(error),
+      })
+      fail(action === "copy" ? "copy link" : "open link", error)
+    } finally {
+      setBusyShare(null)
+    }
+  }
+
+  const reveal = async (file: string) => {
+    if (!ctx.desktop?.reveal) {
+      fail("reveal", new Error("Reveal in Finder is only available in the desktop app"))
+      return
+    }
+    try {
+      const local = (await ctx.client.rpc(Voice).localPath({
+        directory: props.session.directory,
+        sessionID: props.session.id,
+        path: file,
+      })) as unknown as { path?: string }
+      if (!local?.path) throw new Error("the server returned no local path")
+      const shown = await ctx.desktop.reveal(local.path)
+      if (!shown) throw new Error("the file manager did not reveal the file")
+    } catch (error) {
+      fail("reveal", error)
+    }
+  }
+
   const remove = (file: string) =>
     ctx.client
       .rpc(Voice)
       .remove({ directory: props.session.directory, sessionID: props.session.id, path: file })
       .then((next: unknown) => applyState(next as State))
       .catch((error) => fail("delete", error))
+
+  const openEntrySession = (id?: string) => {
+    if (!id || !/^ses/.test(id)) {
+      ctx.toast.show({
+        title: "Voice: no session to open",
+        description: "Open a session first.",
+        variant: "error",
+        duration: 6000,
+      })
+      return
+    }
+    const ref = ctx.sessions.list().find((s) => s.id === id)
+    const server = ref?.server.id || ctx.sessions.current()?.server.id || ctx.servers.list()[0]
+    if (!server) {
+      ctx.toast.show({
+        title: "Voice: no session to open",
+        description: "Open a session first.",
+        variant: "error",
+        duration: 6000,
+      })
+      return
+    }
+    ctx.tabs.open({ server, id }, { focus: true })
+  }
 
   const purge = (days?: number) =>
     ctx.client
@@ -215,6 +388,39 @@ function AudioPanel(props: { session: Session }) {
       .then((next: unknown) => applyState(next as State))
       .catch((error) => fail("switch mode", error))
 
+  /**
+   * Two hosts on one shared folder both drain the queue. This machine cannot
+   * change the other one's mode directly, but the override file is per-host, so
+   * it can set that machine's entry and the other side picks it up.
+   */
+  const fixOtherHost = async () => {
+    const other = state()?.otherHost
+    if (!other) return
+    const ok = await ctx.dialogs.confirm({
+      title: "Stop the second host?",
+      description: `${other.machine} is also running as host on this folder, so both machines play the queue. Set it to client? It switches within a few seconds once that machine has this update.`,
+      confirm: "Make it client",
+    })
+    if (!ok) return
+    await ctx.client
+      .rpc(Voice)
+      .setMode({
+        directory: props.session.directory,
+        sessionID: props.session.id,
+        mode: "client",
+        machine: other.machine,
+      })
+      .then((next: unknown) => applyState(next as State))
+      .catch((error) => fail("make the other host a client", error))
+  }
+
+  const setRecapDelivery = (value: "push" | "sms" | "host") =>
+    ctx.client
+      .rpc(Voice)
+      .setRecapDelivery({ directory: props.session.directory, sessionID: props.session.id, value })
+      .then((next: unknown) => applyState(next as State))
+      .catch((error) => fail("recap delivery", error))
+
   const clearLog = () =>
     ctx.client
       .rpc(Voice)
@@ -222,8 +428,15 @@ function AudioPanel(props: { session: Session }) {
       .then((next: unknown) => applyState(next as State))
       .catch((error) => fail("clear log", error))
 
+  const clearQueue = () =>
+    ctx.client
+      .rpc(Voice)
+      .clearQueue({ directory: props.session.directory, sessionID: props.session.id })
+      .then((next: unknown) => applyState(next as State))
+      .catch((error) => fail("clear queue", error))
+
   const playbackAction = (
-    action: "pause" | "resume" | "seek" | "rate",
+    action: "pause" | "resume" | "seek" | "rate" | "next",
     position?: number,
     rate?: number,
   ) =>
@@ -340,6 +553,22 @@ function AudioPanel(props: { session: Session }) {
         .voice-btn[data-danger="true"]:hover { background: rgba(192, 80, 77, 0.18); }
         .voice-btn[aria-pressed="true"] { background: rgba(127, 127, 127, 0.3); font-weight: 600; }
         .voice-btn-icon { padding: 0 6px; }
+        .voice-row-actions {
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          max-width: 0;
+          overflow: hidden;
+          opacity: 0;
+          pointer-events: none;
+          transition: max-width 140ms ease, opacity 120ms ease;
+        }
+        .voice-row:hover .voice-row-actions,
+        .voice-row:focus-within .voice-row-actions {
+          max-width: 240px;
+          opacity: 1;
+          pointer-events: auto;
+        }
       `}</style>
       <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center" }}>
         <div style={{ display: "flex", "align-items": "baseline", gap: "8px" }}>
@@ -381,7 +610,7 @@ function AudioPanel(props: { session: Session }) {
           display: "flex",
           "align-items": "center",
           gap: "8px",
-          "flex-wrap": "nowrap",
+          "flex-wrap": "wrap",
           "min-width": "0",
         }}
       >
@@ -401,6 +630,34 @@ function AudioPanel(props: { session: Session }) {
           />
           Run as host on this machine
         </label>
+        <label
+          style={{ display: "flex", "align-items": "center", gap: "6px", "flex": "0 0 auto" }}
+          title="Debug: copy/open links as http://127.0.0.1:<port> instead of the tunnel hostname. The tunnel stays up; only the link base changes."
+        >
+          <input
+            type="checkbox"
+            checked={loopbackLinks()}
+            onChange={(event) => setLoopbackLinks(event.currentTarget.checked)}
+          />
+          Debug: loopback links
+        </label>
+        <label
+          style={{ display: "flex", "align-items": "center", gap: "6px", "flex": "0 0 auto" }}
+          title="Where a recap goes: phone notification (push), a text message, or nowhere (the Mac may speak it)"
+        >
+          <span>Recap delivery</span>
+          <select
+            value={state()?.recapDelivery ?? "push"}
+            onChange={(event) =>
+              void setRecapDelivery(event.currentTarget.value as "push" | "sms" | "host")
+            }
+            style={{ "font-size": "11px", padding: "1px 2px" }}
+          >
+            <option value="push">Push notification</option>
+            <option value="sms">Text message</option>
+            <option value="host">Host only (no network)</option>
+          </select>
+        </label>
         <Show when={state()?.modeSource === "override"}>
           <button
             type="button"
@@ -412,26 +669,48 @@ function AudioPanel(props: { session: Session }) {
             Auto
           </button>
         </Show>
-        <Show when={state()?.mode === "host" && state()?.otherHost}>
-          <span
-            title={`Another host is active: ${state()?.otherHost?.machine} (${Math.max(
-              0,
-              Math.round((Date.now() - (state()?.otherHost?.at ?? Date.now())) / 1000),
-            )}s ago)`}
-            style={{
-              color: "#c08020",
-              "font-size": "11px",
-              "margin-left": "auto",
-              "flex": "0 1 auto",
-              "min-width": "0",
-              overflow: "hidden",
-              "text-overflow": "ellipsis",
-              "white-space": "nowrap",
-            }}
-          >
-            ⚠ {state()?.otherHost?.machine} also host
-          </span>
-        </Show>
+        {/* Always mounted at a fixed height: the warning follows the other
+            machine's heartbeat, and must not move the page when it comes or goes. */}
+        <div
+          style={{
+            "margin-left": "auto",
+            display: "flex",
+            "align-items": "center",
+            "justify-content": "flex-end",
+            gap: "6px",
+            height: "18px",
+            "flex": "0 1 auto",
+            "min-width": "0",
+          }}
+        >
+          <Show when={state()?.mode === "host" && state()?.otherHost}>
+            <span
+              title={`Another host is active: ${state()?.otherHost?.machine} (${Math.max(
+                0,
+                Math.round((Date.now() - (state()?.otherHost?.at ?? Date.now())) / 1000),
+              )}s ago)`}
+              style={{
+                color: "#c08020",
+                "font-size": "11px",
+                "min-width": "0",
+                overflow: "hidden",
+                "text-overflow": "ellipsis",
+                "white-space": "nowrap",
+              }}
+            >
+              ⚠ {state()?.otherHost?.machine} also host
+            </span>
+            <button
+              type="button"
+              className="voice-btn"
+              style={{ "flex": "0 0 auto", "font-size": "11px", padding: "0 4px" }}
+              title={`Set ${state()?.otherHost?.machine} to client, so only this machine hosts this folder`}
+              onClick={() => void fixOtherHost()}
+            >
+              Fix
+            </button>
+          </Show>
+        </div>
       </div>
       <Show when={state()?.cache}>
         <div style={{ opacity: 0.7 }}>
@@ -440,14 +719,50 @@ function AudioPanel(props: { session: Session }) {
         </div>
       </Show>
       <Show when={state()?.queue}>
-        <div style={{ opacity: 0.7 }}>
-          Queue: {state()?.queue?.queued ?? 0} queued · {state()?.queue?.playing ?? 0} playing
-          {(state()?.generating ?? 0) > 0 ? ` · ${state()?.generating} generating` : ""}
-          {state()?.queue?.playingSession
-            ? ` — ${state()?.queue?.playingSession}`
-            : state()?.lastSpeaker
-              ? ` · latest: ${state()?.lastSpeaker?.session}`
-              : ""}
+        <div style={{ display: "flex", "align-items": "center", gap: "8px", opacity: 0.8 }}>
+          <span style={{ flex: "1 1 auto", "min-width": "0" }}>
+            Queue: {state()?.queue?.queued ?? 0} queued · {state()?.queue?.playing ?? 0} playing
+            {(state()?.generating ?? 0) > 0 ? ` · ${state()?.generating} generating` : ""}
+            {state()?.queue?.playingSession
+              ? ` — ${state()?.queue?.playingSession}`
+              : state()?.lastSpeaker
+                ? ` · latest: ${state()?.lastSpeaker?.session}`
+                : ""}
+          </span>
+          <button
+            type="button"
+            className="voice-btn"
+            title="Open the session that is speaking, or spoke last"
+            disabled={!(state()?.queue?.playingSession || state()?.lastSpeaker?.session)}
+            onClick={() => {
+              const id = state()?.queue?.playingSessionID || state()?.lastSpeaker?.sessionID
+              if (!id || !/^ses/.test(id)) {
+                ctx.toast.show({
+                  title: "Voice: no session to open",
+                  description: "Open a session first.",
+                  variant: "error",
+                  duration: 6000,
+                })
+                return
+              }
+              const ref = ctx.sessions.list().find((s) => s.id === id)
+              const server = ref?.server.id || ctx.sessions.current()?.server.id || ctx.servers.list()[0]
+              if (server) ctx.tabs.open({ server, id }, { focus: true })
+            }}
+            style={{ "flex": "0 0 auto" }}
+          >
+            {state()?.queue?.playingSession ? "Jump to speaker" : "Jump to latest"}
+          </button>
+          <button
+            type="button"
+            className="voice-btn"
+            title="Remove items waiting to play; the current item is left alone"
+            disabled={(state()?.queue?.queued ?? 0) === 0}
+            onClick={() => void clearQueue()}
+            style={{ "flex": "0 0 auto" }}
+          >
+            Clear queue
+          </button>
         </div>
       </Show>
       <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
@@ -461,6 +776,15 @@ function AudioPanel(props: { session: Session }) {
               onClick={() => void playbackAction(playback()?.paused ? "resume" : "pause")}
             >
               {playback()?.paused ? "Play" : "Pause"}
+            </button>
+            <button
+              type="button"
+              className="voice-btn"
+              disabled={!playback() && (state()?.queue?.queued ?? 0) === 0}
+              title="Skip to the end of this reply and play the next one"
+              onClick={() => void playbackAction("next")}
+            >
+              Next
             </button>
             <input
               type="range"
@@ -622,65 +946,25 @@ function AudioPanel(props: { session: Session }) {
           Purge all
         </button>
       </div>
-      <Show when={state()?.lastAction}>
-        <div style={{ opacity: 0.8 }}>
-          Last: {state()?.lastAction?.kind}{" "}
-          {state()?.lastAction?.status === "ok"
-            ? "✓"
-            : state()?.lastAction?.status === "error"
-              ? "✗"
-              : state()?.lastAction?.status === "empty"
-                ? "—"
-                : "…"}{" "}
-          {state()?.lastAction?.detail ?? ""}
-          {" · "}
-          {Math.max(0, Math.round((Date.now() - (state()?.lastAction?.at ?? Date.now())) / 1000))}s ago
-        </div>
-      </Show>
+      <div style={{ height: "1.4em", "line-height": "1.4em", overflow: "hidden" }}>
+        <Show when={state()?.lastAction}>
+          <div style={{ opacity: 0.8 }}>
+            Last: {state()?.lastAction?.kind}{" "}
+            {state()?.lastAction?.status === "ok"
+              ? "✓"
+              : state()?.lastAction?.status === "error"
+                ? "✗"
+                : state()?.lastAction?.status === "empty"
+                  ? "—"
+                  : "…"}{" "}
+            {state()?.lastAction?.detail ?? ""}
+            {" · "}
+            {Math.max(0, Math.round((Date.now() - (state()?.lastAction?.at ?? Date.now())) / 1000))}s ago
+          </div>
+        </Show>
+      </div>
       <Show when={purgeText()}>
         <div style={{ opacity: 0.7 }}>{purgeText()}</div>
-      </Show>
-      <Show when={state()?.log?.length}>
-        <div style={{ "border-top": "1px solid rgba(127,127,127,0.3)", "padding-top": "6px" }}>
-          <div
-            style={{
-              display: "flex",
-              "justify-content": "space-between",
-              "align-items": "center",
-              gap: "8px",
-            }}
-          >
-            <div style={{ opacity: 0.7 }}>Log</div>
-            <button
-              type="button"
-              className="voice-btn voice-btn-icon"
-              title="Delete every line in .voice-log.jsonl"
-              onClick={() => void clearLog()}
-            >
-              Clear
-            </button>
-          </div>
-          <div
-            style={{
-              display: "flex",
-              "flex-direction": "column",
-              gap: "2px",
-              "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
-              "font-size": "11px",
-              "max-height": "140px",
-              "overflow-y": "auto",
-            }}
-          >
-            <For each={[...(state()?.log ?? [])].reverse()}>
-              {(line) => (
-                <div style={{ opacity: line.status === "error" ? 1 : 0.75 }}>
-                  {line.at.slice(11, 19)} {line.kind} {line.status}
-                  {line.detail ? ` · ${line.detail}` : ""}
-                </div>
-              )}
-            </For>
-          </div>
-        </div>
       </Show>
       <Show when={state()?.entries.length} fallback={<div style={{ opacity: 0.6 }}>No audio yet.</div>}>
         <div
@@ -694,7 +978,8 @@ function AudioPanel(props: { session: Session }) {
           <For each={state()?.entries ?? []}>
             {(entry: Entry) => (
               <div
-                title="Click to replay"
+                class="voice-row"
+                title={`${entry.path.split("/").pop() ?? entry.path}\nClick to replay`}
                 onClick={() => void replay(entry.path)}
                 style={{
                   display: "flex",
@@ -719,21 +1004,145 @@ function AudioPanel(props: { session: Session }) {
                   {entry.seconds ? `${entry.seconds}s · ` : ""}
                   {age(entry.at)}
                 </span>
-                <button
-                  type="button"
-                  className="voice-btn voice-btn-icon"
-                  title="Delete this file from disk"
-                  aria-label={`Delete ${entryLabel(entry)}`}
-                  onClick={(event) => {
-                    event.stopPropagation()
-                    void remove(entry.path)
-                  }}
-                >
-                  ✕
-                </button>
+                <span class="voice-row-actions">
+                  <Show when={entry.session || entry.sessionID}>
+                    <button
+                      type="button"
+                      className="voice-btn voice-btn-icon"
+                      title="Jump to the session that spoke this"
+                      aria-label={`Jump to the session that spoke ${entryLabel(entry)}`}
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        openEntrySession(entry.sessionID)
+                      }}
+                    >
+                      <svg
+                        width="16"
+                        height="16"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.5"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M9 2h4a1 1 0 0 1 1 1v4" />
+                        <path d="M14 2 8 8" />
+                        <path d="M12 9v4a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h4" />
+                      </svg>
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    className="voice-btn voice-btn-icon"
+                    title="Copy a private, expiring link to this reply"
+                    aria-label={`Copy link for ${entryLabel(entry)}`}
+                    disabled={busyShare() === entry.path}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      void shareLink(entry.path, "copy")
+                    }}
+                  >
+                    {busyShare() === entry.path ? "…" : "⧉"}
+                  </button>
+                  <button
+                    type="button"
+                    className="voice-btn voice-btn-icon"
+                    title="Open this reply's private link in the browser"
+                    aria-label={`Open link for ${entryLabel(entry)}`}
+                    disabled={busyShare() === entry.path}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      void shareLink(entry.path, "open")
+                    }}
+                  >
+                    ↗
+                  </button>
+                  <button
+                    type="button"
+                    className="voice-btn voice-btn-icon"
+                    title="Reveal this file in Finder"
+                    aria-label={`Reveal ${entryLabel(entry)} in Finder`}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      void reveal(entry.path)
+                    }}
+                  >
+                    ⌖
+                  </button>
+                  <button
+                    type="button"
+                    className="voice-btn voice-btn-icon"
+                    title="Delete this file from disk"
+                    aria-label={`Delete ${entryLabel(entry)}`}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      void remove(entry.path)
+                    }}
+                  >
+                    ✕
+                  </button>
+                </span>
               </div>
             )}
           </For>
+        </div>
+      </Show>
+      <Show when={state()?.log?.length}>
+        <div style={{ "border-top": "1px solid rgba(127,127,127,0.3)", "padding-top": "6px" }}>
+          <div
+            style={{
+              display: "flex",
+              "justify-content": "space-between",
+              "align-items": "center",
+              gap: "8px",
+            }}
+          >
+            <button
+              type="button"
+              className="voice-btn"
+              aria-expanded={logOpen()}
+              title={logOpen() ? "Collapse the log" : "Expand the log"}
+              onClick={() => setLogOpen((open) => !open)}
+              style={{ display: "flex", "align-items": "center", gap: "6px" }}
+            >
+              <span aria-hidden="true">{logOpen() ? "▾" : "▸"}</span>
+              Log
+              <span style={{ opacity: 0.55 }}>({state()?.log?.length ?? 0})</span>
+            </button>
+            <button
+              type="button"
+              className="voice-btn voice-btn-icon"
+              title="Delete every line in .voice-log.jsonl"
+              onClick={() => void clearLog()}
+            >
+              Clear
+            </button>
+          </div>
+          <Show when={logOpen()}>
+            <div
+              style={{
+                display: "flex",
+                "flex-direction": "column",
+                gap: "2px",
+                "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
+                "font-size": "11px",
+                "max-height": "140px",
+                "overflow-y": "auto",
+                "margin-top": "4px",
+              }}
+            >
+              <For each={[...(state()?.log ?? [])].reverse()}>
+                {(line) => (
+                  <div style={{ opacity: line.status === "error" ? 1 : 0.75 }}>
+                    {line.at.slice(11, 19)} {line.kind} {line.status}
+                    {line.detail ? ` · ${line.detail}` : ""}
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
         </div>
       </Show>
       </div>
@@ -742,6 +1151,10 @@ function AudioPanel(props: { session: Session }) {
 }
 
 export default Plugin.define({
+  icons: {
+    speaker:
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><path d="M3 6h2.5L9 3.5v9L5.5 10H3z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M11 5.5c.8.7 1.2 1.5 1.2 2.5s-.4 1.8-1.2 2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  },
   i18n: {
     en: {
       title: "Audio",
@@ -770,12 +1183,48 @@ export default Plugin.define({
       })
     }
 
+    const openSessionTab = (id: string) => {
+      const ref = ctx.sessions.list().find((s) => s.id === id)
+      const server = ref?.server.id || ctx.sessions.current()?.server.id || ctx.servers.list()[0]
+      if (!server) {
+        ctx.toast.show({ title: "Voice: no session to open", description: "Open a session first.", variant: "error", duration: 6000 })
+        return
+      }
+      ctx.tabs.open({ server, id }, { focus: true })
+    }
+
+    const jumpToSpeaker = async (session?: Session) => {
+      const here = session ?? current()
+      const directory = here?.directory ?? ctx.sessions.list()[0]?.location?.directory
+      if (!directory) {
+        ctx.toast.show({ title: "Voice: nothing to jump to", description: "Open a session first.", duration: 6000 })
+        return
+      }
+      try {
+        const s = (await ctx.client.rpc(Voice).state({ directory, ...(here ? { sessionID: here.id } : {}) })) as State
+        const speaking = s?.queue?.playingSession || s?.lastSpeaker?.session
+        if (!speaking) {
+          ctx.toast.show({ title: "Voice: nothing is speaking", description: "No reply has been spoken in this project yet.", duration: 5000 })
+          return
+        }
+        const id = s?.queue?.playingSessionID || s?.lastSpeaker?.sessionID
+        if (!id || !/^ses/.test(id)) {
+          ctx.toast.show({ title: "Voice: no session to open", description: "Open a session first.", variant: "error", duration: 6000 })
+          return
+        }
+        openSessionTab(id)
+      } catch (error) {
+        fail("jump to the speaking session", error)
+      }
+    }
+
     const runCommand = (input?: string) => {
       const { verb, parts } = parseVoiceInput(input)
       const scope = (parts[1] ?? "session").toLowerCase()
       if (!verb || verb === "open" || verb === "tool") return openTool()
       const session = current()
       if (!session) return
+      if (verb === "jump" || verb === "speaker") return void jumpToSpeaker(session)
       if (verb === "status") return openTool()
       if (verb === "repeat" || verb === "last") {
         openTool()
@@ -861,6 +1310,8 @@ export default Plugin.define({
         id: "main",
         title: "Audio",
         description: "recent replies and mute",
+        icon: ctx.icons.speaker,
+        order: 20,
         run: openTool,
       }),
     )
