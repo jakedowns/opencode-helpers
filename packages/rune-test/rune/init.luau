@@ -3,30 +3,33 @@
 --
 --   Three stages, one surface:
 --     Blocks  the OpenCode E as simulated blocks; press, shove, pop the guy out of it
---     Bevel   tiles whose rims, shading and specular follow the pointer
+--     Bevel   tiles lit from the pointer, with sliders for the light and the bevel depth;
+--             hover a tile and it heats up along a blackbody ramp and lights its neighbours
 --     Cube    six coloured faces at half alpha, rotating in perspective
 --   Each frame is rasterised in Luau into an RGBA buffer and uploaded with
 --   Images:UpdateRgba, so the whole thing is one code path: buffers in, pixels out.
 --
---   The demos below the field run in this plugin's own VM and print what they return.
---   The last row pokes Rune's own surfaces.
+--   A meter under the field reports the loop's frame rate and how long the last paint took.
 
 local plugin = require("@opencode/plugin")
 local ui = require("@opencode/ui")
 local physics = require("@self/physics")
 local lighting = require("@self/lighting")
 local cube = require("@self/cube")
+local sliders = require("@self/slider")
 local demos = require("@self/demos")
 
 local SURFACE_W = 320
 local SURFACE_H = 200
+local SLIDER_W = 240
+local SLIDER_H = 16
 
 local WEAK = table.freeze({ size = 11, color = "text-weak" })
 local BODY = table.freeze({ size = 11.5, color = "text-weak" })
 
 local MODES = {
     { id = "blocks", label = "Blocks", hint = "Press a block to knock it out of the E; drag to shove the loose ones. Pure Luau: gravity, walls, restitution and pairwise collisions, rasterised into a buffer." },
-    { id = "bevel", label = "Bevel", hint = "Move the pointer over the field: each tile's face shading, rim highlights and specular dot follow the light." },
+    { id = "bevel", label = "Bevel", hint = "Move the pointer: every tile's shading, rims and specular follow it. Hover a tile to heat it up — it ramps through a blackbody curve and lights the tiles around it." },
     { id = "cube", label = "Cube", hint = "Six coloured faces at 0.5 alpha, projected and sorted back to front, so the far side shows through the near one." },
 }
 
@@ -36,6 +39,7 @@ return plugin.defineWindow(function(ctx)
     local Terminal = ctx:GetService("Terminal")
     local Images = ctx:GetService("Images")
     local Theme = ctx:GetService("Theme")
+    local System = ctx:GetService("System")
 
     local changed = ctx:CreateSignal()
 
@@ -49,11 +53,23 @@ return plugin.defineWindow(function(ctx)
         cube = cube.new(SURFACE_W, SURFACE_H),
     }
 
+    local lightSizeSlider = sliders.new(Images, resolve, SLIDER_W, SLIDER_H, 0.45)
+    local falloffSlider = sliders.new(Images, resolve, SLIDER_W, SLIDER_H, 0.5)
+    local bevelSlider = sliders.new(Images, resolve, SLIDER_W, SLIDER_H, 0.5)
+
     local mode = "blocks"
     local surface = Images:CreateSurface(SURFACE_W, SURFACE_H)
     local paused = false
     local running = true
     local output: { string } = {}
+    local fps = 0
+    local paintMs = 0
+
+    local function applyBevel()
+        stages.bevel:configure(lightSizeSlider:value(), falloffSlider:value(), bevelSlider:value())
+        changed:Fire()
+    end
+    applyBevel()
 
     local function hint(): string
         for _, item in MODES do
@@ -71,15 +87,29 @@ return plugin.defineWindow(function(ctx)
         end
     end
 
+    local function percent(value: number): string
+        return string.format("%d%%", math.floor(value * 100 + 0.5))
+    end
+
     ctx.Disposing:Connect(function()
         running = false
     end)
 
-    -- One step per frame on the host's clock. A stage that has nothing to show returns false,
-    -- so a settled pile costs no redraws.
+    -- One step per frame on the host's clock. The loop also owns the meter: a second's worth of
+    -- frames gives the rate, and the render reports how long its paint took.
     task.spawn(function()
+        local frames = 0
+        local window = 0
         while running do
             local dt = task.wait()
+            frames += 1
+            window += dt
+            if window >= 1 then
+                fps = frames / window
+                frames = 0
+                window = 0
+                changed:Fire()
+            end
             local stage = stages[mode]
             if not paused and stage ~= nil and stage:step(dt) then
                 changed:Fire()
@@ -91,7 +121,7 @@ return plugin.defineWindow(function(ctx)
         id = "open",
         title = "Rune test bench: toggle",
         description = "Luau live: blocks, bevel lighting, a half-alpha cube, and Rune's own surfaces",
-        keywords = "luau rune lua test bench physics blocks lighting cube sandbox",
+        keywords = "luau rune lua test bench physics blocks lighting cube sandbox fps",
         section = "general",
         bind = "mod+shift+l",
         slash = { name = "luau" },
@@ -111,10 +141,6 @@ return plugin.defineWindow(function(ctx)
             local stage = stages[mode]
             local version = `{changed:Version()}:{Theme:Current().id}:{props.sessionId}:{tostring(paused)}:{mode}`
             return view:Memo("panel", version, function()
-                if surface ~= nil and stage ~= nil then
-                    Images:UpdateRgba(surface, stage:paint(), SURFACE_W, SURFACE_H)
-                end
-
                 local children: { ui.Node } = {}
 
                 table.insert(children, ui.text("Rune test bench", { size = 15, weight = "semibold" }))
@@ -135,7 +161,11 @@ return plugin.defineWindow(function(ctx)
                 end
                 table.insert(children, ui.row({ gap = 6, wrap = true }, switcher))
 
-                if surface ~= nil then
+                if surface ~= nil and stage ~= nil then
+                    local started = System:Now()
+                    Images:UpdateRgba(surface, stage:paint(), SURFACE_W, SURFACE_H)
+                    paintMs = System:Now() - started
+
                     table.insert(children, ui.surface({
                         key = "field",
                         image = surface,
@@ -164,7 +194,11 @@ return plugin.defineWindow(function(ctx)
                             end
                         end),
                     }))
-                    table.insert(children, ui.text(hint(), BODY))
+                    table.insert(children, ui.row({ align = "center", gap = 8 }, {
+                        ui.text(hint(), BODY),
+                        ui.spacer({}),
+                        ui.text(string.format("%.0f fps · paint %.1f ms", fps, paintMs), WEAK),
+                    }))
                 else
                     table.insert(children, ui.text("Images:CreateSurface refused a live surface, so the field is off.", {
                         size = 11.5,
@@ -214,6 +248,41 @@ return plugin.defineWindow(function(ctx)
 
                 if mode == "blocks" then
                     table.insert(children, ui.text(`{stages.blocks:looseCount()} loose block(s)`, WEAK))
+                elseif mode == "bevel" then
+                    local function sliderRow(label: string, slider: any)
+                        if slider:surface() ~= nil then
+                            Images:UpdateRgba(slider:surface(), slider:paint(), SLIDER_W, SLIDER_H)
+                        end
+                        table.insert(children, ui.row({ align = "center", gap = 8 }, {
+                            ui.text(label, { size = 11, color = "text-weak" }),
+                            ui.spacer({}),
+                            ui.text(percent(slider:value()), WEAK),
+                        }))
+                        if slider:surface() ~= nil then
+                            table.insert(children, ui.surface({
+                                key = "slider-" .. label,
+                                image = slider:surface(),
+                                fit = "fill",
+                                w = SLIDER_W,
+                                h = SLIDER_H,
+                                radius = 4,
+                                placeholder = "bg-weak",
+                                onPointerDown = view:Handler(function(event)
+                                    slider:drag(event.nx or 0)
+                                    applyBevel()
+                                end),
+                                onPointerMove = view:Handler(function(event)
+                                    if (event.buttons or 0) > 0 then
+                                        slider:drag(event.nx or 0)
+                                        applyBevel()
+                                    end
+                                end),
+                            }))
+                        end
+                    end
+                    sliderRow("Light size", lightSizeSlider)
+                    sliderRow("Falloff", falloffSlider)
+                    sliderRow("Bevel depth", bevelSlider)
                 end
 
                 table.insert(children, ui.divider({ my = 4 }))
@@ -249,7 +318,7 @@ return plugin.defineWindow(function(ctx)
                         text = "Toast",
                         size = "small",
                         onPress = view:Handler(function()
-                            Toast:Success("Rune test bench", `{mode} is drawing at {SURFACE_W}x{SURFACE_H} from Luau`)
+                            Toast:Success("Rune test bench", `{string.format("%.0f", fps)} fps, {mode} is drawing at {SURFACE_W}x{SURFACE_H}`)
                         end),
                     }),
                     ui.button({

@@ -4,7 +4,8 @@
  * Blocks runs the falling-E simulation from the Luau bench, Bevel lights a
  * grid of tiles from the pointer, and Cube spins a transparent cube. All three
  * draw straight into a 2D context from a single animation frame loop; the
- * component's signals only move on a click, never per frame.
+ * component's signals move on a click, plus the fps meter once a second — never
+ * per frame.
  */
 
 import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
@@ -55,6 +56,15 @@ const chip = {
   "font-size": "11px",
 } as const;
 
+/** The bevel dials: muted track and thumb, small enough to sit under the field. */
+const slider = {
+  display: "block",
+  width: "100%",
+  height: "16px",
+  "accent-color": "rgba(127,127,127,0.85)",
+  cursor: "pointer",
+} as const;
+
 /** Used for the first frame or two, before the element reports the app's colours. */
 const initialPalette: Palette = {
   ink: [212, 212, 212],
@@ -68,10 +78,19 @@ export function Field() {
   const [paused, setPaused] = createSignal(false);
   const [loose, setLoose] = createSignal(0);
   const [note, setNote] = createSignal<string>();
+  const [lightSize, setLightSize] = createSignal(0.45);
+  const [falloff, setFalloff] = createSignal(0.5);
+  const [bevelDepth, setBevelDepth] = createSignal(0.5);
+  const [meter, setMeter] = createSignal("-- fps · paint -- ms");
 
   const blocks = createBlocks(WIDTH, HEIGHT);
   const bevel = createBevel(WIDTH, HEIGHT);
   const cube = createCube(WIDTH, HEIGHT);
+
+  const applyBevel = () => {
+    bevel.configure({ lightSize: lightSize(), falloff: falloff(), bevel: bevelDepth() });
+  };
+  applyBevel();
 
   let canvas: HTMLCanvasElement | undefined;
   let dragging = false;
@@ -103,6 +122,9 @@ export function Field() {
     window.addEventListener("focus", onFocus);
 
     let last = performance.now();
+    let frames = 0;
+    let meterStart = performance.now();
+    let paintMs = 0;
     const draw = (now: number) => {
       if (!live) return;
       const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
@@ -119,6 +141,7 @@ export function Field() {
       context.setTransform(dpr, 0, 0, dpr, 0, 0);
       context.clearRect(0, 0, WIDTH, HEIGHT);
 
+      const paintStart = performance.now();
       const current = mode();
       if (current === "blocks") {
         if (!paused()) blocks.step(dt);
@@ -126,10 +149,22 @@ export function Field() {
         const count = blocks.looseCount();
         if (count !== loose()) setLoose(count);
       } else if (current === "bevel") {
+        bevel.step(dt);
         bevel.draw(context, palette);
       } else {
         cube.step(dt);
         cube.draw(context);
+      }
+      paintMs = performance.now() - paintStart;
+
+      // A second's worth of frames gives the rate; the text moves once a second,
+      // never per frame, so the canvas keeps its signals quiet.
+      frames += 1;
+      const elapsed = now - meterStart;
+      if (elapsed >= 1000) {
+        setMeter(`${Math.round((frames * 1000) / elapsed)} fps · paint ${paintMs.toFixed(1)} ms`);
+        frames = 0;
+        meterStart = now;
       }
 
       frame = requestAnimationFrame(draw);
@@ -231,6 +266,9 @@ export function Field() {
           if (mode() === "bevel") bevel.lightAt(p.nx, p.ny);
           else if (mode() === "blocks" && dragging) blocks.shove(p.x, p.y);
         }}
+        onPointerLeave={() => {
+          if (mode() === "bevel") bevel.pointerLeave();
+        }}
         onPointerUp={(event) => {
           dragging = false;
           if (event.currentTarget.hasPointerCapture(event.pointerId)) {
@@ -281,16 +319,71 @@ export function Field() {
       </Show>
 
       <Show when={mode() === "bevel"}>
-        <div style={{ ...muted, "font-size": "10.5px", padding: "6px 0 0" }}>
-          Move the pointer over the tiles: the light, the rims and the specular follow it.
+        <div style={{ display: "flex", "flex-direction": "column", gap: "3px", padding: "8px 0 0" }}>
+          <For
+            each={[
+              { label: "Light size", value: lightSize, set: setLightSize },
+              { label: "Falloff", value: falloff, set: setFalloff },
+              { label: "Bevel depth", value: bevelDepth, set: setBevelDepth },
+            ]}
+          >
+            {(item) => (
+              <div>
+                <div
+                  style={{
+                    ...muted,
+                    display: "flex",
+                    "justify-content": "space-between",
+                    "font-size": "12px",
+                    "line-height": "1.4",
+                  }}
+                >
+                  <span>{item.label}</span>
+                  <span>{Math.round(item.value() * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.01"
+                  value={item.value()}
+                  aria-label={item.label}
+                  onInput={(event) => {
+                    item.set(Number(event.currentTarget.value));
+                    applyBevel();
+                  }}
+                  style={slider}
+                />
+              </div>
+            )}
+          </For>
         </div>
       </Show>
 
-      <Show when={mode() === "cube"}>
-        <div style={{ ...muted, "font-size": "10.5px", padding: "6px 0 0" }}>
-          Six half-alpha faces, projected and sorted back to front.
-        </div>
-      </Show>
+      <div
+        style={{
+          ...muted,
+          display: "flex",
+          "align-items": "baseline",
+          gap: "8px",
+          padding: "6px 0 0",
+          "font-size": "10.5px",
+          "line-height": "1.4",
+        }}
+      >
+        <span>
+          {mode() === "blocks"
+            ? "Click one to knock it out; drag to shove."
+            : mode() === "bevel"
+              ? "Hover a tile: the light follows, and it heats along a blackbody ramp."
+              : "Six half-alpha faces, projected and sorted back to front."}
+        </span>
+        <span
+          style={{ "margin-left": "auto", "white-space": "nowrap", "font-size": "10px", opacity: "0.9" }}
+        >
+          {meter()}
+        </span>
+      </div>
     </div>
   );
 }

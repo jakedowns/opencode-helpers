@@ -4,10 +4,24 @@
  * field has one way to put pixels on screen.
  */
 
-import { css, shade, type Palette } from "./theme";
+import { css, mix, shade, type Palette, type Rgb } from "./theme";
+
+export type BevelConfig = {
+  /** 0..1: the light's apparent size. Small is sharp and directional, big is washed. */
+  readonly lightSize: number;
+  /** 0..1: how fast the light dies with distance from the pointer. */
+  readonly falloff: number;
+  /** 0..1: how deep the receiver is cut: wider recess, wider rim strips. */
+  readonly bevel: number;
+};
 
 export type Bevel = {
   lightAt(nx: number, ny: number): void;
+  /** The pointer left the canvas, so nothing is hovered and everything cools. */
+  pointerLeave(): void;
+  configure(config: BevelConfig): void;
+  /** Advances the heat ramp; true while any tile is still warming or cooling. */
+  step(dt: number): boolean;
   draw(ctx: CanvasRenderingContext2D, palette: Palette): void;
 };
 
@@ -20,67 +34,176 @@ const COLS = 4;
 const ROWS = 3;
 const GAP = 12;
 const LIGHT_Z = 130;
+const REACH = 150;
+const HEAT_UP = 0.38; // per second: about 2.6 s from cold to full
+const HEAT_DOWN = 0.16;
+
+function clamp01(value: number): number {
+  return Math.min(1, Math.max(0, value));
+}
+
+/**
+ * Blackbody colour for a heat of 0..1 over 800..3400 K (Tanner Helland's fit,
+ * clipped to the range where it is smooth), then dimmed with the heat itself.
+ */
+function blackbody(heat: number): Rgb {
+  const kelvin = 800 + clamp01(heat) * 2600;
+  const red = 255;
+  let green: number;
+  let blue: number;
+  if (kelvin <= 6600) {
+    green = 99.4708025861 * Math.log(kelvin / 100) - 161.1195681661;
+    blue = kelvin <= 1900 ? 0 : 138.5177312231 * Math.log(kelvin / 100 - 10) - 305.0447927307;
+  } else {
+    green = 288.1221695283 * Math.pow(kelvin / 100 - 60, -0.0755148492);
+    blue = 255;
+  }
+  const glow = Math.pow(clamp01(heat), 0.7);
+  return [
+    Math.min(255, Math.max(0, red * glow)),
+    Math.min(255, Math.max(0, green * glow)),
+    Math.min(255, Math.max(0, blue * glow)),
+  ];
+}
 
 export function createBevel(width: number, height: number): Bevel {
   let lightX = width / 2;
   let lightY = height * 0.2;
+
+  let lightSize = 0.45;
+  let falloff = 0.5;
+  let bevel = 0.5;
 
   const byWidth = Math.floor((width - GAP * (COLS - 1) - 32) / COLS);
   const byHeight = Math.floor((height - GAP * (ROWS - 1) - 24) / ROWS);
   const tile = Math.max(8, Math.min(byWidth, byHeight));
   const left = (width - (COLS * tile + (COLS - 1) * GAP)) / 2;
   const top = (height - (ROWS * tile + (ROWS - 1) * GAP)) / 2;
+  const count = COLS * ROWS;
+
+  // Per-tile state: where it is, and how hot it is (0..1).
+  const centreX: number[] = [];
+  const centreY: number[] = [];
+  const heat: number[] = new Array<number>(count).fill(0);
+  for (let index = 0; index < count; index += 1) {
+    const col = index % COLS;
+    const row = Math.floor(index / COLS);
+    centreX.push(left + col * (tile + GAP) + tile / 2);
+    centreY.push(top + row * (tile + GAP) + tile / 2);
+  }
+  let hovered: number | undefined;
+
+  function tileAt(nx: number, ny: number): number | undefined {
+    const px = nx * width;
+    const py = ny * height;
+    const half = tile / 2;
+    for (let index = 0; index < count; index += 1) {
+      if (Math.abs(px - centreX[index]!) <= half && Math.abs(py - centreY[index]!) <= half) {
+        return index;
+      }
+    }
+    return undefined;
+  }
 
   function draw(ctx: CanvasRenderingContext2D, palette: Palette): void {
-    const socket = css(shade(palette.surface, 0.16));
+    const base = palette.surface;
+    const lift = palette.lift;
+    const socket = css(shade(base, 0.16));
 
-    for (let row = 0; row < ROWS; row += 1) {
-      for (let col = 0; col < COLS; col += 1) {
-        const x = left + col * (tile + GAP);
-        const y = top + row * (tile + GAP);
-        const cx = x + tile / 2;
-        const cy = y + tile / 2;
+    const dirWeight = 1 - lightSize * 0.62;
+    const power = 0.7 + falloff * 2.6;
+    const rimWidth = Math.floor(1 + bevel * 5);
+    const socketPad = Math.floor(bevel * 4);
+    const facePad = socketPad + 2;
+    const specRadius = 3 + lightSize * 11;
 
-        const dx = lightX - cx;
-        const dy = lightY - cy;
-        const len = Math.max(1, Math.sqrt(dx * dx + dy * dy + LIGHT_Z * LIGHT_Z));
-        const hx = dx / len;
-        const hy = dy / len;
-        const hz = LIGHT_Z / len;
-
-        // The socket reads as a recess; the face sits inside it.
-        ctx.fillStyle = socket;
-        ctx.fillRect(x, y, tile, tile);
-
-        const face = shade(palette.surface, 0.62 + 0.5 * hz);
-        ctx.fillStyle = css(face);
-        ctx.fillRect(x + 3, y + 3, tile - 6, tile - 6);
-
-        // Rims: the two sides the light reaches get bright, the others fall away.
-        const bright = css(shade(face, 1.55));
-        const dim = css(shade(face, 0.55));
-        const strongTop = hy < -0.28;
-        const strongBottom = hy > 0.28;
-        const strongLeft = hx < -0.28;
-        const strongRight = hx > 0.28;
-
-        ctx.fillStyle = strongTop ? bright : dim;
-        ctx.fillRect(x + 3, y + 3, tile - 6, 2);
-        ctx.fillStyle = strongBottom ? bright : dim;
-        ctx.fillRect(x + 3, y + tile - 5, tile - 6, 2);
-        ctx.fillStyle = strongLeft ? bright : dim;
-        ctx.fillRect(x + 3, y + 3, 2, tile - 6);
-        ctx.fillStyle = strongRight ? bright : dim;
-        ctx.fillRect(x + tile - 5, y + 3, 2, tile - 6);
-
-        // Specular: a small hot spot on the face, pulled toward the light.
-        const sx = cx + hx * tile * 0.24;
-        const sy = cy + hy * tile * 0.24;
-        ctx.fillStyle = css(shade(palette.lift, 1.4));
-        ctx.fillRect(sx - 5, sy - 5, 10, 10);
-        ctx.fillStyle = "rgba(255,255,255,1)";
-        ctx.fillRect(sx - 2, sy - 2, 4, 4);
+    // Who each hot tile warms: a soft inverse-square in tile space.
+    const warm: number[] = new Array<number>(count).fill(0);
+    for (let source = 0; source < count; source += 1) {
+      const h = heat[source]!;
+      if (h <= 0.01) continue;
+      for (let target = 0; target < count; target += 1) {
+        if (target === source) continue;
+        const dx = centreX[source]! - centreX[target]!;
+        const dy = centreY[source]! - centreY[target]!;
+        warm[target] = warm[target]! + (h * 0.9) / (1 + Math.pow(Math.sqrt(dx * dx + dy * dy) / 78, 2));
       }
+    }
+
+    for (let index = 0; index < count; index += 1) {
+      const col = index % COLS;
+      const row = Math.floor(index / COLS);
+      const x = left + col * (tile + GAP);
+      const y = top + row * (tile + GAP);
+      const cx = centreX[index]!;
+      const cy = centreY[index]!;
+
+      const dx = lightX - cx;
+      const dy = lightY - cy;
+      const flat = Math.sqrt(dx * dx + dy * dy);
+      const len = Math.max(1, Math.sqrt(flat * flat + LIGHT_Z * LIGHT_Z));
+      const hx = dx / len;
+      const hy = dy / len;
+      const hz = LIGHT_Z / len;
+
+      const atten = Math.min(1, Math.max(0.04, 1 / (1 + Math.pow(flat / REACH, power))));
+
+      // Its own heat, plus what its neighbours are throwing at it.
+      const own = heat[index]!;
+      const cast = Math.min(1, Math.max(0, warm[index]!));
+      const ember = blackbody(own);
+      const neighbour = blackbody(Math.max(0.25, cast));
+
+      // The halo first: three steps, so the glow reads before the tile covers it.
+      if (own > 0.06) {
+        for (let step = 3; step >= 1; step -= 1) {
+          const grow = step * 6 * own;
+          const tint = shade(ember, 0.18 + 0.14 * (3 - step));
+          ctx.fillStyle = css(tint);
+          ctx.fillRect(x - grow, y - grow, tile + grow * 2, tile + grow * 2);
+        }
+      }
+
+      // The socket reads as a recess; the face sits inside it.
+      ctx.fillStyle = socket;
+      ctx.fillRect(x, y, tile, tile);
+
+      let face = shade(base, 0.34 + (0.72 * hz + 0.2) * atten);
+      face = mix(face, neighbour, cast * 0.5);
+      face = mix(face, ember, own * 0.92);
+      ctx.fillStyle = css(face);
+      ctx.fillRect(x + facePad, y + facePad, tile - 2 * facePad, tile - 2 * facePad);
+
+      // Rims: the two sides the light reaches get bright, the others fall away.
+      const topK = 1 + (Math.max(0, -hy) * 1.5 - Math.max(0, hy) * 0.55) * dirWeight * atten;
+      const bottomK = 1 + (Math.max(0, hy) * 1.5 - Math.max(0, -hy) * 0.55) * dirWeight * atten;
+      const leftK = 1 + (Math.max(0, -hx) * 1.5 - Math.max(0, hx) * 0.55) * dirWeight * atten;
+      const rightK = 1 + (Math.max(0, hx) * 1.5 - Math.max(0, -hx) * 0.55) * dirWeight * atten;
+
+      const span = tile - 2 * facePad;
+      const rimTop = mix(shade(face, topK), ember, own * 0.7);
+      const rimBottom = mix(shade(face, bottomK), ember, own * 0.7);
+      const rimLeft = mix(shade(face, leftK), ember, own * 0.7);
+      const rimRight = mix(shade(face, rightK), ember, own * 0.7);
+
+      ctx.fillStyle = css(rimTop);
+      ctx.fillRect(x + facePad, y + facePad, span, rimWidth);
+      ctx.fillStyle = css(rimBottom);
+      ctx.fillRect(x + facePad, y + tile - facePad - rimWidth, span, rimWidth);
+      ctx.fillStyle = css(rimLeft);
+      ctx.fillRect(x + facePad, y + facePad, rimWidth, span);
+      ctx.fillStyle = css(rimRight);
+      ctx.fillRect(x + tile - facePad - rimWidth, y + facePad, rimWidth, span);
+
+      // Specular from the pointer, dimmer while the tile glows: it is lit from within.
+      const sx = cx + hx * tile * 0.24;
+      const sy = cy + hy * tile * 0.24;
+      const outer = specRadius * 1.7;
+      const spec = 0.9 + 0.7 * atten;
+      ctx.fillStyle = css(shade(lift, spec));
+      ctx.fillRect(sx - outer, sy - outer, outer * 2, outer * 2);
+      ctx.fillStyle = css(mix([255, 255, 255], ember, own * 0.8));
+      ctx.fillRect(sx - specRadius, sy - specRadius, specRadius * 2, specRadius * 2);
     }
   }
 
@@ -88,6 +211,31 @@ export function createBevel(width: number, height: number): Bevel {
     lightAt(nx: number, ny: number): void {
       lightX = nx * width;
       lightY = ny * height;
+      hovered = tileAt(nx, ny);
+    },
+    pointerLeave(): void {
+      hovered = undefined;
+    },
+    configure(config: BevelConfig): void {
+      lightSize = clamp01(config.lightSize);
+      falloff = clamp01(config.falloff);
+      bevel = clamp01(config.bevel);
+    },
+    step(dt: number): boolean {
+      let stepped = false;
+      for (let index = 0; index < count; index += 1) {
+        const target = index === hovered ? 1 : 0;
+        const value = heat[index]!;
+        if (value === target) continue;
+        const rate = target > value ? HEAT_UP : HEAT_DOWN;
+        const next = value + (target > value ? rate * dt : -rate * dt);
+        heat[index] =
+          (target > value && next >= target) || (target < value && next <= target)
+            ? target
+            : Math.min(1, Math.max(0, next));
+        stepped = true;
+      }
+      return stepped;
     },
     draw,
   };
