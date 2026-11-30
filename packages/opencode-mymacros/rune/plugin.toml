@@ -1,0 +1,9 @@
+id = "jakedowns-macros"
+name = "Macros"
+version = "1.0.0"
+contract = "1.0"
+description = "Your own /slash and palette macros, configured in a side panel"
+
+[[stores]]
+name = "prefs"
+scope = "global"

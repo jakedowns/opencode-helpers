@@ -11,6 +11,7 @@
   "files": [
     "src",
     "dist",
+    "rune",
     "README.md"
   ],
   "scripts": {
