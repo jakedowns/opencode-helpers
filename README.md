@@ -16,7 +16,29 @@ monorepo
 | `@jakedowns/opencode-launcher-panel` | Every side panel as a responsive grid: three columns down to one |
 | `@jakedowns/opencode-session-inspector` | Session Inspector for OpenCode Desktop: what the session can read, write and run, and which rule decides it |
 | `@jakedowns/opencode-theme-picker` | Theme next/prev keys, a hover-to-preview grid panel, a theme editor, and a visual gallery |
-| `@jakedowns/opencode-rune-test` | Rune test bench for OpenCode Desktop: run Luau snippets, and open the terminal, file and diff surfaces |
+| `@jakedowns/opencode-rune-test` | Test bench for both desktops: Luau snippets plus a live field (block physics, pointer-driven bevel lighting, a half-alpha cube). Electron half in `src/`, Rune half in `rune/` (Luau) |
+
+## Rune variants
+
+OpenCode (Rune) — the Rust desktop app — does not load Electron `gui-experimental` bundles
+([anomalyco/opencode-rune#1633](https://github.com/anomalyco/opencode-rune/issues/1633)); its
+plugins are Luau folders (`plugin.toml` + `init.luau`). Packages that ship both keep the Rune
+plugin in `rune/`:
+
+| Package | Rune plugin id | What it does |
+| --- | --- | --- |
+| `rune-test` | `rune-test` | blocks, pointer-driven bevel lighting, a half-alpha cube, Luau demos |
+| `opencode-mymacros` | `jakedowns-macros` | a /slash per macro, straight into the composer |
+| `review-panel` | `jakedowns-inbox` | sessions with unread activity, as an inbox |
+
+```sh
+sh scripts/install-rune.sh                  # every package with a rune/ folder
+sh scripts/install-rune.sh review-panel     # just one
+```
+
+Rune asks to enable each plugin once and remembers its files' SHA-256; `opencode-desktop
+--plugin-index` lists what loaded. Ids never take a built-in's: `review` ships as
+`jakedowns-inbox`.
 
 Consumers: 
 
