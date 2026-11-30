@@ -4,21 +4,27 @@
 // them at runtime.
 /** @jsxImportSource @opentui/solid */
 import type { Plugin } from "@opencode/plugin/tui"
+import { Show } from "solid-js"
+import type { Prefs } from "./prefs.ts"
+import { ThemePanel } from "./panel.tsx"
 
 type Context = Plugin.Context
-import { Show } from "solid-js"
-import { ThemePanel } from "./panel.tsx"
 
 export const PANEL = "themes"
 
-export function registerThemePanel(context: Context) {
+export function registerThemePanel(
+  context: Context,
+  prefs: any,
+  update: (mutation: (draft: Prefs) => void) => Promise<void>,
+  apply: (name: string) => Promise<void>,
+) {
   const options = context.options as { bindPanel?: string | false }
 
   context.ui.slot({
     append: "session.panel",
     render: (panel) => (
       <Show when={panel.name === PANEL}>
-        <ThemePanel context={context} panel={panel} />
+        <ThemePanel context={context} panel={panel} prefs={prefs} update={update} apply={apply} />
       </Show>
     ),
   })

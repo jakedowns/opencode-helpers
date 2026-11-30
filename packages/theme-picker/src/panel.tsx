@@ -3,11 +3,9 @@
 // this workspace: the JSX intrinsics come from there, and OpenCode supplies
 // them at runtime.
 /** @jsxImportSource @opentui/solid */
-// The theme panel: a grid of built-ins (hover previews, click keeps it) and an
-// editor that copies one and writes a V1 theme file as a new theme.
+// The theme panel: a grid of built-ins (hover previews, click keeps it), a
+// favorites ring, per-session/workspace pins, and an editor for a new theme.
 import type { Plugin } from "@opencode/plugin/tui"
-
-type Context = Plugin.Context
 import type { PanelInput } from "@opencode/plugin/tui/context"
 import { For, Show, createMemo, createSignal, onCleanup } from "solid-js"
 import { readFile, unlink, writeFile } from "node:fs/promises"
@@ -15,8 +13,16 @@ import path from "node:path"
 import { PALETTES } from "./palettes.ts"
 import { configDirectory, configPath, readThemeName, setThemeName, starterDocument } from "./store.ts"
 import { THEME_FIELDS, isHex, writeThemeFile, type Palette } from "./theme-file.ts"
+import { favoriteStep, pinSession, pinWorkspace, toggleFavorite, type Prefs } from "./prefs.ts"
 
-type Props = { context: Context; panel: PanelInput }
+type Context = Plugin.Context
+type Props = {
+  context: Context
+  panel: PanelInput
+  prefs: Prefs
+  update: (mutation: (draft: Prefs) => void) => Promise<void>
+  apply: (name: string) => Promise<void>
+}
 
 const ALL = PALETTES
 const DRAFT = "_theme-picker-draft"
@@ -36,6 +42,12 @@ export function ThemePanel(props: Props) {
   void readFile(file(), "utf8")
     .then((text) => setCommitted(readThemeName(text)))
     .catch(() => setCommitted("opencode"))
+
+  const sessionID = () => {
+    const route = props.context.ui.router.current()
+    return route.type === "session" ? props.context.data.session.root(route.sessionID) : undefined
+  }
+  const directory = () => props.context.location?.directory
 
   let timer: ReturnType<typeof setTimeout> | undefined
 
@@ -62,16 +74,55 @@ export function ThemePanel(props: Props) {
     void writeName(name).then(() => props.context.ui.toast.show({ message: `theme → ${name}`, duration: 900 }))
   }
 
-  const shown = createMemo(() => ALL.filter((item) => item.mode === props.context.themeMode).sort((a, b) => a.name.localeCompare(b.name)))
-  const columns = () => Math.max(1, Math.min(4, Math.floor((props.panel.width - 2) / 20)))
-  const cell = () => Math.max(16, Math.floor((props.panel.width - 2) / columns()) - 1)
-  const rows = createMemo(() => {
-    const list = shown()
-    const size = columns()
-    const out: Palette[][] = []
-    for (let at = 0; at < list.length; at += size) out.push(list.slice(at, at + size))
-    return out
-  })
+  async function favoriteStep2(direction: 1 | -1) {
+    const list = props.prefs.favorites
+    if (!list.length) {
+      props.context.ui.toast.show({ message: "no favorites yet: click a card's star", duration: 1400 })
+      return
+    }
+    const next = favoriteStep(list, committed(), direction)
+    if (!next) return
+    setHover(next)
+    setCommitted(next)
+    await props.apply(next)
+  }
+
+  async function star(name: string, event?: { stopPropagation?: () => void }) {
+    event?.stopPropagation?.()
+    await props.update((draft) => {
+      draft.favorites = toggleFavorite(draft.favorites, name)
+    })
+  }
+
+  async function pinSessionHere() {
+    const id = sessionID()
+    const name = hover() ?? committed()
+    if (!id || !name) return
+    await props.update((draft) => {
+      pinSession(draft, id, name)
+    })
+    props.context.ui.toast.show({ message: `${name} pinned to this session`, duration: 1200 })
+  }
+
+  async function pinWorkspaceHere() {
+    const dir = directory()
+    const name = hover() ?? committed()
+    if (!dir || !name) return
+    await props.update((draft) => {
+      pinWorkspace(draft, dir, name)
+    })
+    props.context.ui.toast.show({ message: `${name} pinned to ${dir}`, duration: 1200 })
+  }
+
+  async function clearPins() {
+    const id = sessionID()
+    const dir = directory()
+    await props.update((draft) => {
+      if (id) delete draft.sessions[id]
+      if (dir) delete draft.workspaces[dir]
+    })
+    props.context.ui.toast.show({ message: "pins cleared here", duration: 1000 })
+  }
 
   function edit(name: string) {
     const base = ALL.find((item) => item.name === name && item.mode === props.context.themeMode) ?? ALL.find((item) => item.name === name)
@@ -85,8 +136,7 @@ export function ThemePanel(props: Props) {
   async function applyDraft() {
     const value = draft()
     if (!value) return
-    const palette: Palette = { ...value, name: DRAFT }
-    await writeThemeFile(themesDir(), DRAFT, palette)
+    await writeThemeFile(themesDir(), DRAFT, { ...value, name: DRAFT })
     try {
       process.kill(process.pid, "SIGUSR2")
     } catch {
@@ -113,8 +163,7 @@ export function ThemePanel(props: Props) {
       props.context.ui.toast.show({ variant: "warning", message: "expected #rrggbb" })
       return
     }
-    const next: Palette = { ...value, c: { ...value.c, [field.key]: answer.trim() } }
-    setDraft(next)
+    setDraft({ ...value, c: { ...value.c, [field.key]: answer.trim() } })
     await applyDraft()
   }
 
@@ -155,10 +204,21 @@ export function ThemePanel(props: Props) {
       void unlink(path.join(themesDir(), DRAFT + ".json")).catch(() => {})
       const restore = committed()
       if (restore) void writeName(restore)
-    } else if (!view().startsWith("editor")) {
+    } else if (view() !== "editor") {
       const restore = committed()
       if (restore) void writeName(restore)
     }
+  })
+
+  const shown = createMemo(() => ALL.filter((item) => item.mode === props.context.themeMode).sort((a, b) => a.name.localeCompare(b.name)))
+  const columns = () => Math.max(1, Math.min(4, Math.floor((props.panel.width - 2) / 20)))
+  const cell = () => Math.max(16, Math.floor((props.panel.width - 2) / columns()) - 1)
+  const rows = createMemo(() => {
+    const list = shown()
+    const size = columns()
+    const out: Palette[][] = []
+    for (let at = 0; at < list.length; at += size) out.push(list.slice(at, at + size))
+    return out
   })
 
   return (
@@ -166,9 +226,27 @@ export function ThemePanel(props: Props) {
       <Show when={view() === "grid"} fallback={<Editor context={props.context} draft={draft} row={row} setRow={setRow} onEdit={editField} onSave={save} onBack={back} />}>
         <box flexDirection="row" gap={1}>
           <text fg={props.context.theme.text.base}>themes</text>
+          <text fg={props.context.theme.text.muted}>{shown().length + " · " + props.context.themeMode}</text>
+          <box onMouseDown={() => void favoriteStep2(-1)}>
+            <text fg={props.context.theme.text.action.primary.base}>{"‹"}</text>
+          </box>
+          <box onMouseDown={() => void favoriteStep2(1)}>
+            <text fg={props.context.theme.text.action.primary.base}>{"›"}</text>
+          </box>
           <text fg={props.context.theme.text.muted}>
-            {shown().length + " · " + props.context.themeMode + " · click sets, hover previews, e edits"}
+            {props.prefs.favorites.length ? "★ " + props.prefs.favorites.join(" ") : "★ none — click a star"}
           </text>
+        </box>
+        <box flexDirection="row" gap={2}>
+          <box onMouseDown={() => void pinSessionHere()}>
+            <text fg={props.context.theme.text.muted}>{"[pin session]"}</text>
+          </box>
+          <box onMouseDown={() => void pinWorkspaceHere()}>
+            <text fg={props.context.theme.text.muted}>{"[pin workspace]"}</text>
+          </box>
+          <box onMouseDown={() => void clearPins()}>
+            <text fg={props.context.theme.text.muted}>{"[clear]"}</text>
+          </box>
         </box>
         <For each={rows()}>
           {(line) => (
@@ -186,7 +264,14 @@ export function ThemePanel(props: Props) {
                     onMouseMove={() => preview(item.name)}
                     onMouseDown={() => keep(item.name)}
                   >
-                    <text fg={item.c.text}>{(hover() === item.name || committed() === item.name ? "› " : "  ") + item.name}</text>
+                    <box flexDirection="row">
+                      <text fg={item.c.text}>{(hover() === item.name || committed() === item.name ? "› " : "  ") + item.name}</text>
+                      <box onMouseDown={(event) => void star(item.name, event)}>
+                        <text fg={props.prefs.favorites.includes(item.name) ? item.c.link : item.c.muted}>
+                          {props.prefs.favorites.includes(item.name) ? " ★" : " ☆"}
+                        </text>
+                      </box>
+                    </box>
                     <box flexDirection="row">
                       <For each={SWATCHES}>{(key) => <text fg={item.c[key]}>{"██"}</text>}</For>
                     </box>
@@ -215,7 +300,7 @@ function Editor(props: {
     <box flexDirection="column" flexGrow={1} gap={0}>
       <box flexDirection="row" gap={1}>
         <text fg={props.context.theme.text.base}>{"edit " + (value()?.name ?? "")}</text>
-        <text fg={props.context.theme.text.muted}>{"click a value to change it · save writes ~/.config/opencode/themes/"}</text>
+        <text fg={props.context.theme.text.muted}>{"click a value · save writes ~/.config/opencode/themes/"}</text>
       </box>
       <For each={THEME_FIELDS}>
         {(field, index) => (
