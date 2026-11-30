@@ -11,6 +11,8 @@ so the tools are there and write to that thread. The panel's status line may not
 show this, because the entry is per session and injected by the driver, not in
 OpenCode's config.
 
+For the full setup — global vs project vs one-run, the manual config, the `add-mcp.sh` helper, and uninstalling — see [docs/opencode-mcp/README.md](docs/opencode-mcp/README.md). The short version follows.
+
 ## Every other session: add the server yourself
 
 The address is always **`http://127.0.0.1:4320/api/mcp?agent=opencode`** — the
