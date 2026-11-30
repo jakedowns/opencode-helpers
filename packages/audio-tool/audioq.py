@@ -56,6 +56,10 @@ PLAYER_POLL = 0.1
 PROGRESS_INTERVAL = 0.5
 MIN_RATE = 0.25
 MAX_RATE = 4.0
+# Watchdog: a player that outlives its file by more than this many seconds is
+# assumed wedged on a dead or switched audio device and gets killed, so one bad
+# playback can never hold the whole queue. Set AUDIOQ_STALL_GRACE=0 to disable.
+STALL_GRACE = float(os.environ.get("AUDIOQ_STALL_GRACE", "3"))
 
 POLL_SECONDS = 0.25
 MAX_PLAYED = 100
@@ -844,6 +848,62 @@ def _cleanup_seeks(queue_dir):
             continue
 
 
+def _etime_seconds(value):
+    """Parse ps etime ([[dd-]hh:]mm:ss) into seconds."""
+    days = 0
+    if "-" in value:
+        head, value = value.split("-", 1)
+        days = int(head)
+    parts = [int(p) for p in value.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    hours, minutes, seconds = parts[-3:]
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def _sweep_stale_players(queue_dir):
+    """Kill players left running past their file's length by an earlier drainer.
+
+    The in-play watchdog covers a player this process started; this covers the
+    other half of the problem: a hung player orphaned when its drainer died (or
+    was killed) keeps holding the audio device forever.
+    """
+    if STALL_GRACE <= 0:
+        return
+    playing = os.path.join(queue_dir, "playing")
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,etime=,args="],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit():
+            continue
+        pid, etime, args = int(parts[0]), parts[1], parts[2]
+        if playing not in args or ".wav" not in args:
+            continue
+        try:
+            wav = next((a for a in shlex.split(args)
+                        if a.startswith(playing) and a.endswith(".wav")), "")
+        except ValueError:
+            continue
+        limit = wav_seconds(wav) if wav else 0.0
+        if limit <= 0:
+            continue
+        try:
+            elapsed = _etime_seconds(etime)
+        except ValueError:
+            continue
+        if elapsed > limit + STALL_GRACE:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                continue
+            _log(queue_dir, "watchdog: killed stale player %s (%ds > %.0fs)"
+                 % (pid, elapsed, limit))
+
+
 def _play(queue_dir, wav, player, dry_run=False):
     if dry_run:
         return 0, ""
@@ -863,6 +923,9 @@ def _play(queue_dir, wav, player, dry_run=False):
         total = 0.0
     if total <= 0:
         total = wav_seconds(wav) or 0.0
+    # The file itself is the authority on how long this may take: a stale or
+    # missing sidecar must never make the watchdog cut a real reply short.
+    expected = max(total, wav_seconds(wav) or 0.0)
     seek_dir = os.path.join(queue_dir, SEEK_DIR)
 
     fds = []
@@ -912,6 +975,21 @@ def _play(queue_dir, wav, player, dry_run=False):
                 last_publish = now
             if rc is not None:
                 break
+
+            # Watchdog: afplay blocks forever if its output device disappears or
+            # changes mid-stream (Bluetooth sleep, device switch, coreaudiod
+            # restart). Paused playback is exempt: it is meant to sit still.
+            if expected > 0 and paused_at is None:
+                played = offset + max(0.0, now - started - paused_total) * rate
+                if played > expected + STALL_GRACE:
+                    _log(queue_dir, "watchdog: %s overran %.1fs of %.1fs, killing pid %s"
+                         % (os.path.basename(wav), played, expected, proc.pid))
+                    _stop_player(proc)
+                    try:
+                        proc.stderr.close()
+                    except (OSError, AttributeError):
+                        pass
+                    return 124, "watchdog: overran %.0fs of %.0fs" % (played, expected)
 
             control = _read_json_file(control_path)
             try:
@@ -1055,9 +1133,14 @@ def drain(queue_dir=None, player=None, once=False, dry_run=False, stop_event=Non
             _cleanup_orphans(queue_dir)
             _cleanup_seeks(queue_dir)
             _recover_playing(queue_dir)
+            _sweep_stale_players(queue_dir)
             _prune_played(queue_dir)
 
+            last_sweep = time.time()
             while not stop.is_set():
+                if time.time() - last_sweep > 30:
+                    _sweep_stale_players(queue_dir)
+                    last_sweep = time.time()
                 names = _sorted_wavs(queue_dir)
                 if not names:
                     if once:

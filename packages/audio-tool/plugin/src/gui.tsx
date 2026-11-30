@@ -1311,7 +1311,7 @@ export default Plugin.define({
         title: "Audio",
         description: "recent replies and mute",
         icon: ctx.icons.speaker,
-        order: 20,
+        order: 120,
         run: openTool,
       }),
     )
