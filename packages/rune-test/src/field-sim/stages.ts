@@ -161,10 +161,10 @@ export function createBevel(width: number, height: number): Bevel {
     for (let index = 0; index < count; index += 1) {
       const col = index % COLS;
       const row = Math.floor(index / COLS);
-      const x = left + col * (tile + GAP);
-      const y = top + row * (tile + GAP);
-      const cx = centreX[index]!;
-      const cy = centreY[index]!;
+      let x = left + col * (tile + GAP);
+      let y = top + row * (tile + GAP);
+      let cx = centreX[index]!;
+      let cy = centreY[index]!;
 
       const dx = lightX - cx;
       const dy = lightY - cy;
@@ -178,6 +178,18 @@ export function createBevel(width: number, height: number): Bevel {
 
       // Its own heat, plus what its neighbours are throwing at it.
       const own = heat[index]!;
+
+      // Heat makes it shake. The amplitude grows with the temperature, and the light
+      // moves with the tile, so a hot one buzzes in place instead of glowing still.
+      if (own > 0.02) {
+        const shake = own * (1.2 + 2.6 * own);
+        const ox = (Math.random() - 0.5) * 2 * shake;
+        const oy = (Math.random() - 0.5) * 2 * shake;
+        x += ox;
+        y += oy;
+        cx += ox;
+        cy += oy;
+      }
       const cast = Math.min(1, Math.max(0, warm[index]!));
       const ember = blackbody(own);
       const neighbour = blackbody(Math.max(0.25, cast));
@@ -247,14 +259,17 @@ export function createBevel(width: number, height: number): Bevel {
       for (let index = 0; index < count; index += 1) {
         const target = index === hovered ? 1 : 0;
         const value = heat[index]!;
-        if (value === target) continue;
-        const rate = target > value ? HEAT_UP : HEAT_DOWN;
-        const next = value + (target > value ? rate * dt : -rate * dt);
-        heat[index] =
-          (target > value && next >= target) || (target < value && next <= target)
-            ? target
-            : Math.min(1, Math.max(0, next));
-        stepped = true;
+        if (value !== target) {
+          const rate = target > value ? HEAT_UP : HEAT_DOWN;
+          const next = value + (target > value ? rate * dt : -rate * dt);
+          heat[index] =
+            (target > value && next >= target) || (target < value && next <= target)
+              ? target
+              : Math.min(1, Math.max(0, next));
+          stepped = true;
+        }
+        // A warm tile shakes, so the frame has to keep coming even once the ramp settles.
+        if (heat[index]! > 0.01) stepped = true;
       }
       return stepped;
     },

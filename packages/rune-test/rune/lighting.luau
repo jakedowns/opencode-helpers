@@ -214,6 +214,10 @@ local function makeStage(width: number, height: number, resolve: (token: string)
                 heat[index] = math.clamp(next, 0, 1)
                 stepped = true
             end
+            -- A warm tile shakes, so the frame has to keep coming even once the ramp settles.
+            if heat[index] > 0.01 then
+                stepped = true
+            end
         end
         if dirty then
             dirty = false
@@ -289,6 +293,18 @@ local function makeStage(width: number, height: number, resolve: (token: string)
 
             -- Its own heat, plus what its neighbours are throwing at it.
             local own = heat[index]
+
+            -- Heat makes it shake. The amplitude grows with the temperature, and the light
+            -- moves with the tile, so a hot one buzzes in place instead of glowing still.
+            if own > 0.02 then
+                local shake = own * (1.2 + 2.6 * own)
+                local ox = (math.random() - 0.5) * 2 * shake
+                local oy = (math.random() - 0.5) * 2 * shake
+                x += ox
+                y += oy
+                cx += ox
+                cy += oy
+            end
             local cast = math.clamp(warm[index], 0, 1)
             local ember = blackbody(own)
             local neighbour = blackbody(math.clamp(cast, 0.25, 1))
