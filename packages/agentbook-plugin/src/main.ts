@@ -25,26 +25,56 @@ declare const __dirname: string;
 const AGENTBOOK = "http://127.0.0.1:4310";
 
 // Which thread each OpenCode session has in agentbook: the ones this panel
-// promoted, by session id. A session agentbook started is found on the page
-// instead, by its own id. Kept beside the rest of OpenCode's config.
+// promoted, by session id, with the birdname agentbook gave the thread when it
+// has one. A session agentbook started is found on the page instead, by its own
+// id. Kept beside the rest of OpenCode's config.
 const THREADS = path.join(os.homedir(), ".config", "opencode", "agentbook-panel-threads.json");
 
-function threads(): Record<string, string> {
+// What is kept of a session's thread: where it is, and the name agentbook gave it (it names every thread it follows
+// after a bird; a talk the panel started has none).
+interface ThreadRef {
+  url: string;
+  label?: string;
+}
+
+// Entries kept before names were are the URL alone; read them as such, and write them back as refs.
+function threads(): Record<string, ThreadRef> {
+  let kept: Record<string, ThreadRef | string>;
   try {
-    return JSON.parse(fs.readFileSync(THREADS, "utf8")) as Record<string, string>;
+    kept = JSON.parse(fs.readFileSync(THREADS, "utf8")) as Record<string, ThreadRef | string>;
   } catch {
     return {};
   }
+  const out: Record<string, ThreadRef> = {};
+  for (const [id, v] of Object.entries(kept || {})) {
+    if (typeof v === "string") out[id] = { url: v };
+    else if (v && typeof v.url === "string") out[id] = v.label ? { url: v.url, label: v.label } : { url: v.url };
+  }
+  return out;
 }
 
-function rememberThread(sessionId: string, url: string): void {
+function rememberThread(sessionId: string, ref: ThreadRef): void {
   const all = threads();
-  all[sessionId] = url;
+  all[sessionId] = ref;
   try {
     fs.mkdirSync(path.dirname(THREADS), { recursive: true });
     fs.writeFileSync(THREADS, JSON.stringify(all, null, 2) + "\n", { mode: 0o600 });
   } catch {
     // A map that can't be written still works for this run, through the page.
+  }
+}
+
+// A thread's name on the page, by the session id it is under: its birdname and title, or null when the page doesn't
+// know that session (a talk, one it doesn't follow) or can't be reached.
+async function pageThread(cookie: () => Promise<string>, sessionId: string): Promise<{ label?: string; title?: string } | null> {
+  try {
+    const c = await cookie();
+    const res = await fetch(`${AGENTBOOK}/api/sessions/${encodeURIComponent(sessionId)}`, { headers: { cookie: c } });
+    if (!res.ok) return null;
+    const detail = (await res.json().catch(() => ({}))) as { label?: string | null; title?: string | null };
+    return { ...(detail.label ? { label: detail.label } : {}), ...(detail.title ? { title: detail.title } : {}) };
+  } catch {
+    return null;
   }
 }
 
@@ -167,7 +197,9 @@ export const main: Plugin.MainSetup = (ctx) => {
       const c = await signedIn();
       if (input.action === "promote") {
         const made = await promote(c, input);
-        rememberThread(input.sessionId, made.url);
+        // The talk it made has no name of its own; the session's thread may have one, if agentbook follows it too.
+        const page = await pageThread(signedIn, input.sessionId);
+        rememberThread(input.sessionId, { url: made.url, ...(page?.label ? { label: page.label } : {}) });
         return made;
       }
       if (input.action === "page") return toPage(c, input);
@@ -191,22 +223,16 @@ export const main: Plugin.MainSetup = (ctx) => {
     },
     async thread(input) {
       const known = threads()[input.sessionId];
-      if (known) return { url: known };
-      // A thread agentbook started is on the page under the session's own id.
-      try {
-        const c = await signedIn();
-        const res = await fetch(`${AGENTBOOK}/api/sessions/${encodeURIComponent(input.sessionId)}`, { headers: { cookie: c } });
-        if (res.ok) {
-          const detail = (await res.json().catch(() => ({}))) as { label?: string | null; title?: string | null };
-          return {
-            url: `${AGENTBOOK}/#/threads/${encodeURIComponent(input.sessionId)}`,
-            ...(detail.label ? { label: detail.label } : {}),
-            ...(detail.title ? { title: detail.title } : {}),
-          };
-        }
-      } catch {
-        // Not signed in, or the page is off: no thread to open.
+      // The page can name a thread this panel made too: the session may be one agentbook also follows.
+      const page = await pageThread(signedIn, input.sessionId);
+      if (known) {
+        const label = page?.label || known.label;
+        // Keep the name, so the pill still has one when the page is off or this machine isn't signed in.
+        if (label && label !== known.label) rememberThread(input.sessionId, { url: known.url, label });
+        return { url: known.url, ...(label ? { label } : {}), ...(page?.title ? { title: page.title } : {}) };
       }
+      // A thread agentbook started is on the page under the session's own id.
+      if (page) return { url: `${AGENTBOOK}/#/threads/${encodeURIComponent(input.sessionId)}`, ...page };
       return { url: "" };
     },
     help() {
