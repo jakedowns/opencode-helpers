@@ -237,7 +237,7 @@ const setup: Plugin.Setup<typeof definition> = (ctx) => {
     id: "macros",
     title: ctx.t("panel.title"),
     icon: "console",
-    order: 50,
+    order: 150,
     opened: !!ctx.sessions.current() && ctx.layout.state(`${ctx.id}:macros`, ctx.sessions.current()!) !== "closed",
     run: open,
   }))
@@ -250,7 +250,7 @@ const setup: Plugin.Setup<typeof definition> = (ctx) => {
       get title() {
         return ctx.t("panel.title")
       },
-      order: 50,
+      order: 150,
       kind: "menu",
       icon: "console",
     },
