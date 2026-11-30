@@ -190,6 +190,75 @@ function PageForm(props: {
   );
 }
 
+/** The thread step, in the app's dialog: its title and description, editable before it's pushed. */
+function ThreadForm(props: {
+  title: string;
+  description: string;
+  onCreate: (title: string, description: string) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [title, setTitle] = createSignal(props.title);
+  const [description, setDescription] = createSignal(props.description);
+  const [busy, setBusy] = createSignal(false);
+  const [err, setErr] = createSignal<string | null>(null);
+
+  const run = async () => {
+    if (busy()) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      await props.onCreate(title().trim(), description().trim());
+      props.onClose();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div style={{ width: "520px", "max-width": "90vw", padding: "18px 18px 16px", display: "grid", gap: "12px", "font-size": "13px", "line-height": "1.5" }}>
+      <div style={{ "font-size": "16px", "font-weight": "600" }}>Convert to agentbook thread</div>
+      <p style={{ margin: "0", ...muted }}>Its title and description, as they'll show on agentbook. Edit either before it's pushed.</p>
+      <label style={{ display: "grid", gap: "4px" }}>
+        <span style={muted}>Title</span>
+        <input
+          value={title()}
+          onInput={(e) => setTitle(e.currentTarget.value)}
+          placeholder="What this session was about"
+          maxLength={200}
+          style={field}
+        />
+      </label>
+      <label style={{ display: "grid", gap: "4px" }}>
+        <span style={muted}>Description</span>
+        <textarea
+          value={description()}
+          onInput={(e) => setDescription(e.currentTarget.value)}
+          rows={10}
+          placeholder="What happened, what's still open…"
+          style={field}
+        />
+      </label>
+      <div style={{ display: "flex", gap: "8px", "justify-content": "flex-end", "align-items": "center" }}>
+        <button type="button" style={{ ...button, width: "auto", "justify-self": "auto" }} onClick={props.onClose} disabled={busy()}>
+          Cancel
+        </button>
+        <button
+          type="button"
+          style={{ ...button, width: "auto", "justify-self": "auto" }}
+          onClick={() => void run()}
+          disabled={busy() || !title().trim()}
+          title={title().trim() ? "Create the thread on agentbook" : "A thread needs a title"}
+        >
+          {busy() ? "Creating…" : "Create thread"}
+        </button>
+      </div>
+      {err() ? <p style={{ margin: "0", color: "rgba(220,80,60,1)", "font-size": "12.5px", "white-space": "pre-wrap" }}>{err()}</p> : null}
+    </div>
+  );
+}
+
 export default Plugin.define({
   i18n: {
     en: {
@@ -262,12 +331,12 @@ export default Plugin.define({
       );
       const linkCount = () => (links()?.pages.length || 0) + (links()?.groups.length || 0);
 
-      const write = async (action: AgentbookAction, session: MountedSession, notes = "") => {
+      const write = async (action: AgentbookAction, session: MountedSession, notes = "", draft?: { title: string; text: string }) => {
         if (busy()) return;
         setBusy(action);
         setErr(null);
         try {
-          const made = await api.run({ action, sessionId: session.id, notes, ...(await collect(session)) });
+          const made = await api.run({ action, sessionId: session.id, notes, directory: session.directory, ...(draft ?? (await collect(session))) });
           ctx.system.openExternal(made.url);
           if (action === "promote") void refetch();
         } catch (e) {
@@ -287,6 +356,20 @@ export default Plugin.define({
           ...(notes ? ["", `My notes:`, notes] : []),
         ].join("\n");
         await session.server.client.session.prompt({ sessionID: session.id, text });
+      };
+
+      // The title and description are what agentbook gets: read the session first, then let them be edited
+      // before it's pushed.
+      const openThread = async (session: MountedSession) => {
+        const draft = await collect(session);
+        ctx.dialogs.open((dialog) => (
+          <ThreadForm
+            title={draft.title}
+            description={draft.text}
+            onCreate={(title, description) => write("promote", session, "", { title, text: description })}
+            onClose={() => dialog.close()}
+          />
+        ));
       };
 
       const openPage = (session: MountedSession) => {
@@ -340,7 +423,15 @@ export default Plugin.define({
                 type="button"
                 style={button}
                 disabled={busy() !== null || (!a.open && thread.loading)}
-                onClick={() => (a.open ? ctx.system.openExternal(threadUrl()) : a.action === "page" ? openPage(props.session()) : void write(a.action, props.session()))}
+                onClick={() =>
+                  a.open
+                    ? ctx.system.openExternal(threadUrl())
+                    : a.action === "page"
+                      ? openPage(props.session())
+                      : a.action === "promote"
+                        ? void openThread(props.session())
+                        : void write(a.action, props.session())
+                }
               >
                 <div style={{ display: "flex", gap: "9px", "align-items": "flex-start" }}>
                   <Glyph name={a.glyph} />
@@ -429,7 +520,7 @@ export default Plugin.define({
         get title() {
           return ctx.t("title");
         },
-        order: 42,
+        order: 30,
         kind: "menu",
         icon: "globe",
       },
@@ -443,7 +534,7 @@ export default Plugin.define({
       title: ctx.t("title"),
       description: ctx.t("description"),
       icon: "globe",
-      order: 42,
+      order: 30,
       run: () => {
         const current = ctx.sessions.current();
         if (!current) return;
