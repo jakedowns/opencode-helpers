@@ -991,7 +991,7 @@ export default Plugin.define({
       },
       mobile: {
         title: "Nudges",
-        order: 40,
+        order: 140,
         kind: "menu",
         icon: "notifications",
       },
@@ -1006,7 +1006,7 @@ export default Plugin.define({
       id: "nudge-telemetry-launcher",
       title: "Nudges",
       icon: "notifications",
-      order: 40,
+      order: 140,
       description: "Nudge fires, gate decisions, and mute state",
       opened: false,
       run: () => {
