@@ -7,12 +7,14 @@
  * panel uses, then split into three tabs that stay newest-first and deduped.
  */
 
-import { createEffect, createMemo, createResource, createSignal, For, on, Show } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
 import { MenuItem, Panel, Plugin, type MountedSession, type PanelTab } from "@opencode/plugin/gui";
 import { loadMessages, mediaHash, type Attachment, type AttachmentKind, type LinkItem } from "./collect";
 
 const TAB = "media";
 const PAGE = 50;
+/** The media grid starts smaller: tiles are tall, so ten fill the first screen. */
+const MEDIA_PAGE = 10;
 
 const muted = { color: "rgba(127,127,127,1)", opacity: "0.9" } as const;
 
@@ -133,6 +135,96 @@ const moreButton = {
   cursor: "pointer",
 } as const;
 
+/** Two lines of URL: domain on its own line, then the path wrapped, never collapsed to nothing. */
+const linkPath = {
+  ...muted,
+  "min-width": "0",
+  "font-size": "11.5px",
+  "line-height": "1.35",
+  "white-space": "normal",
+  "overflow-wrap": "anywhere",
+  display: "-webkit-box",
+  "-webkit-line-clamp": "2",
+  "-webkit-box-orient": "vertical",
+  overflow: "hidden",
+} as const;
+
+const navButton = {
+  width: "34px",
+  height: "34px",
+  flex: "none",
+  display: "inline-flex",
+  "align-items": "center",
+  "justify-content": "center",
+  border: "1px solid rgba(255,255,255,0.28)",
+  "border-radius": "999px",
+  background: "rgba(255,255,255,0.08)",
+  color: "#fff",
+  "font-size": "18px",
+  "line-height": "1",
+  cursor: "pointer",
+} as const;
+
+const navDisabled = { opacity: "0.35", cursor: "default" } as const;
+
+const pagerButton = {
+  width: "28px",
+  height: "28px",
+  flex: "none",
+  display: "inline-flex",
+  "align-items": "center",
+  "justify-content": "center",
+  border: "1px solid rgba(127,127,127,0.35)",
+  "border-radius": "999px",
+  background: "transparent",
+  color: "inherit",
+  "font-size": "15px",
+  "line-height": "1",
+  cursor: "pointer",
+} as const;
+
+const lightboxBackdrop = {
+  position: "fixed",
+  inset: "0",
+  "z-index": "1000",
+  background: "rgba(0,0,0,0.82)",
+  display: "flex",
+  "align-items": "center",
+  "justify-content": "center",
+  padding: "24px",
+} as const;
+
+const lightboxPanel = {
+  width: "min(94vw, 1100px)",
+  "max-height": "92vh",
+  display: "flex",
+  "flex-direction": "column",
+  gap: "10px",
+  color: "#fff",
+  "font-size": "13px",
+} as const;
+
+const lightboxTop = { display: "flex", "align-items": "center", gap: "10px", "min-width": "0" } as const;
+const lightboxStage = { display: "flex", "align-items": "center", "justify-content": "center", "min-height": "160px", "min-width": "0" } as const;
+const lightboxCaption = { display: "grid", gap: "2px", "min-width": "0" } as const;
+const lightboxActions = { display: "flex", gap: "8px", "flex-wrap": "wrap", "align-items": "center" } as const;
+
+const lightboxButton = {
+  padding: "5px 12px",
+  border: "1px solid rgba(255,255,255,0.3)",
+  "border-radius": "999px",
+  background: "transparent",
+  color: "#fff",
+  font: "inherit",
+  "font-size": "12px",
+  cursor: "pointer",
+} as const;
+
+const lightboxPrimary = {
+  border: "1px solid rgba(120,180,255,0.9)",
+  background: "rgba(80,150,255,0.22)",
+} as const;
+
 type TabId = "media" | "files" | "links";
 type GlyphName = AttachmentKind | "link" | "archive" | "code";
 
@@ -191,12 +283,13 @@ function sourceOf(item: Attachment, serverUrl: string): string | undefined {
   return item.url;
 }
 
-function filePathOf(url: string): string | undefined {
-  try {
-    return decodeURIComponent(new URL(url).pathname);
-  } catch {
-    return undefined;
-  }
+/** The URL Open can use: http(s), or a media: ref served by the session's server. */
+function remoteTarget(item: Attachment | undefined, serverUrl: string): string | undefined {
+  if (!item) return undefined;
+  if (item.url && /^https?:\/\//i.test(item.url)) return item.url;
+  const hash = mediaHash(item.url);
+  if (hash) return serverUrl.replace(/\/+$/, "") + "/api/experimental/media/" + hash;
+  return undefined;
 }
 
 function errorText(error: unknown): string {
@@ -284,7 +377,7 @@ function MediaTile(props: { item: Attachment; src: string | undefined; onOpen: (
     <button
       type="button"
       onClick={props.onOpen}
-      title={props.item.name + " · " + typeLabel(props.item)}
+      title={props.item.path ?? props.item.url ?? props.item.name}
       style={{
         position: "relative",
         display: "block",
@@ -344,14 +437,200 @@ function FileRow(props: { item: Attachment; onOpen: () => void }) {
 function LinkRow(props: { item: LinkItem; onOpen: () => void }) {
   return (
     <button type="button" onClick={props.onOpen} title={props.item.url} style={{ ...rowStyle, "grid-template-columns": "minmax(0, 1fr)" }}>
-      <span style={{ display: "grid", gap: "1px", "min-width": "0" }}>
+      <span style={{ display: "grid", gap: "2px", "min-width": "0" }}>
         <span style={{ display: "flex", gap: "8px", "align-items": "baseline", "min-width": "0" }}>
-          <span style={{ "font-weight": "600", ...ellipsis }}>{props.item.domain}</span>
-          <span style={{ ...muted, "font-size": "11px", "margin-left": "auto", flex: "none" }}>{relative(props.item.createdAt)}</span>
+          <span style={{ "font-weight": "600", "min-width": "0", ...ellipsis }}>{props.item.domain}</span>
+          <span style={{ ...muted, "font-size": "11px", "margin-left": "auto", flex: "none", "white-space": "nowrap" }}>
+            {relative(props.item.createdAt)}
+          </span>
         </span>
-        <span style={{ ...muted, "font-size": "11.5px", ...ellipsis }}>{props.item.path}</span>
+        <span style={linkPath}>{props.item.path}</span>
       </span>
     </button>
+  );
+}
+
+function MediaPager(props: { page: number; pages: number; total: number; onPrev: () => void; onNext: () => void }) {
+  return (
+    <div style={{ display: "flex", "justify-content": "center", "align-items": "center", gap: "10px", padding: "12px 0 4px" }}>
+      <button
+        type="button"
+        onClick={props.onPrev}
+        disabled={props.page <= 1}
+        aria-label="Previous page"
+        style={{ ...pagerButton, ...(props.page <= 1 ? navDisabled : {}) }}
+      >
+        ‹
+      </button>
+      <span style={{ ...muted, "font-size": "11.5px", "white-space": "nowrap" }}>
+        Page {props.page} / {props.pages} · {props.total} total
+      </span>
+      <button
+        type="button"
+        onClick={props.onNext}
+        disabled={props.page >= props.pages}
+        aria-label="Next page"
+        style={{ ...pagerButton, ...(props.page >= props.pages ? navDisabled : {}) }}
+      >
+        ›
+      </button>
+    </div>
+  );
+}
+
+function LightboxMedia(props: { item: Attachment; src: string | undefined }) {
+  return (
+    <Show
+      when={props.src}
+      fallback={
+        <div
+          style={{
+            width: "240px",
+            height: "180px",
+            display: "flex",
+            "align-items": "center",
+            "justify-content": "center",
+            border: "1px solid rgba(255,255,255,0.16)",
+            "border-radius": "10px",
+            color: "rgba(255,255,255,0.6)",
+          }}
+        >
+          <Glyph name={props.item.kind} size={42} />
+        </div>
+      }
+    >
+      <Show
+        when={props.item.kind === "image"}
+        fallback={
+          props.item.kind === "video" ? (
+            <video
+              src={props.src}
+              controls
+              autoplay
+              style={{ "max-width": "100%", "max-height": "68vh", "border-radius": "10px" }}
+            />
+          ) : (
+            <audio src={props.src} controls autoplay style={{ width: "min(70vw, 460px)" }} />
+          )
+        }
+      >
+        <img
+          src={props.src}
+          alt={props.item.name}
+          style={{ "max-width": "100%", "max-height": "68vh", "object-fit": "contain", display: "block", "border-radius": "10px" }}
+        />
+      </Show>
+    </Show>
+  );
+}
+
+function Lightbox(props: {
+  items: readonly Attachment[];
+  index: number;
+  serverUrl: string;
+  onClose: () => void;
+  onReveal: (item: Attachment) => void;
+  onOpen: (item: Attachment) => void;
+  onJump: (messageID: string) => void;
+}) {
+  const [index, setIndex] = createSignal(props.index);
+  const current = createMemo(() => props.items[index()] ?? props.items[0]);
+  const count = () => props.items.length;
+
+  const go = (delta: number) => {
+    const total = count();
+    if (!total) return;
+    setIndex((index() + delta + total) % total);
+  };
+
+  onMount(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        props.onClose();
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        go(-1);
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        go(1);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    onCleanup(() => window.removeEventListener("keydown", onKey));
+  });
+
+  const remote = () => remoteTarget(current(), props.serverUrl);
+  const inline = () => {
+    const item = current();
+    return !!item && !item.path && !remote();
+  };
+
+  return (
+    <div style={lightboxBackdrop} onClick={props.onClose}>
+      <div style={lightboxPanel} onClick={(event) => event.stopPropagation()}>
+        <div style={lightboxTop}>
+          <button type="button" onClick={() => go(-1)} aria-label="Previous" style={navButton}>
+            ‹
+          </button>
+          <span style={{ ...muted, color: "rgba(255,255,255,0.75)" }}>
+            {index() + 1} / {count()}
+          </span>
+          <button type="button" onClick={() => go(1)} aria-label="Next" style={navButton}>
+            ›
+          </button>
+          <span style={{ flex: "1" }} />
+          <button type="button" onClick={props.onClose} aria-label="Close" style={navButton}>
+            ✕
+          </button>
+        </div>
+
+        <div style={lightboxStage}>
+          <Show when={current()} keyed fallback={<p style={{ ...muted, color: "#fff" }}>No media.</p>}>
+            {(item) => <LightboxMedia item={item} src={sourceOf(item, props.serverUrl)} />}
+          </Show>
+        </div>
+
+        <Show when={current()}>
+          {(item) => (
+            <>
+              <div style={lightboxCaption}>
+                <div style={{ ...ellipsis, "font-weight": "600" }} title={item().path ?? item().url ?? item().name}>
+                  {item().name}
+                </div>
+                <div style={{ ...muted, color: "rgba(255,255,255,0.7)", "font-size": "11.5px" }}>
+                  {[typeLabel(item()), bytesLabel(item().size), relative(item().createdAt)].filter(Boolean).join(" · ")}
+                </div>
+              </div>
+              <div style={lightboxActions}>
+                <Show when={item().path}>
+                  <button type="button" style={{ ...lightboxButton, ...lightboxPrimary }} onClick={() => props.onReveal(item())}>
+                    Reveal in Finder
+                  </button>
+                </Show>
+                <Show when={remote()}>
+                  <button type="button" style={lightboxButton} onClick={() => props.onOpen(item())}>
+                    Open
+                  </button>
+                </Show>
+                <Show when={item().messageID}>
+                  <button
+                    type="button"
+                    style={{ ...lightboxButton, ...(inline() ? lightboxPrimary : {}) }}
+                    onClick={() => {
+                      const messageID = item().messageID;
+                      if (messageID) props.onJump(messageID);
+                    }}
+                  >
+                    Jump to chat
+                  </button>
+                </Show>
+              </div>
+            </>
+          )}
+        </Show>
+      </div>
+    </div>
   );
 }
 
@@ -363,17 +642,112 @@ export default Plugin.define({
     },
   },
   setup(ctx) {
+    /** The timeline anchors each message as message-<id>; this is how the app's own jump scrolls. */
+    const timelineScroller = (): HTMLElement | null => {
+      // Cached timelines stay mounted while another tab is shown: only the one
+      // with a box on screen is the session that was just opened.
+      for (const title of document.querySelectorAll<HTMLElement>("[data-session-title]")) {
+        if (!title.getClientRects().length) continue;
+        let node: HTMLElement | null = title;
+        while (node) {
+          const overflow = getComputedStyle(node).overflowY;
+          if ((overflow === "auto" || overflow === "scroll") && node.scrollHeight > node.clientHeight + 8) return node;
+          node = node.parentElement;
+        }
+      }
+      return null;
+    };
+
+    /**
+     * Opens on the message a hit came from rather than the end of the session.
+     * Messages only exist in the DOM once the timeline mounts their page, so
+     * when the anchor is missing this walks back through history until it appears.
+     */
+    const revealMessage = async (sessionID: string, messageID?: string): Promise<void> => {
+      if (!messageID) return;
+      const anchor = "message-" + messageID;
+      // Let the picked tab route before reading its timeline.
+      for (let tries = 0; tries < 40; tries++) {
+        if (ctx.sessions.current()?.id === sessionID) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      const before = timelineScroller()?.scrollTop ?? 0;
+      const started = Date.now();
+      let height = -1;
+      let quiet = 0;
+      while (Date.now() - started < 9000) {
+        const element = document.getElementById(anchor);
+        if (element?.getClientRects().length) {
+          element.scrollIntoView({ block: "center", behavior: "smooth" });
+          const outline = element.style.outline;
+          const offset = element.style.outlineOffset;
+          element.style.outline = "2px solid rgba(80, 160, 255, 0.9)";
+          element.style.outlineOffset = "4px";
+          setTimeout(() => {
+            element.style.outline = outline;
+            element.style.outlineOffset = offset;
+          }, 1800);
+          return;
+        }
+        const scroller = timelineScroller();
+        if (!scroller) {
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          continue;
+        }
+        if (scroller.scrollTop > 2) {
+          scroller.scrollTop = 0;
+          height = scroller.scrollHeight;
+          quiet = 0;
+        } else if (scroller.scrollHeight === height) {
+          if (++quiet > 10) break;
+        } else {
+          height = scroller.scrollHeight;
+          quiet = 0;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+      // Not mounted, even after loading back: leave the session where it was.
+      const scroller = timelineScroller();
+      if (scroller) scroller.scrollTop = before;
+    };
+
     function Body(props: { session: () => MountedSession }) {
       const [tab, setTab] = createSignal<TabId>("media");
-      const [mediaLimit, setMediaLimit] = createSignal(PAGE);
+      const [mediaPage, setMediaPage] = createSignal(1);
       const [fileLimit, setFileLimit] = createSignal(PAGE);
       const [linkLimit, setLinkLimit] = createSignal(PAGE);
 
+      // The app's synced session carries `time.updated`: the cheap last-modified
+      // stamp. Reading it here makes the resource re-run when the session changes,
+      // and the collector can answer from its cache when nothing has.
+      const updatedOf = (session: MountedSession): number | undefined => {
+        try {
+          const synced = session.server.data;
+          if (!synced || synced.session.missing(session.id)) return undefined;
+          return synced.session.get(session.id)?.time?.updated;
+        } catch {
+          return undefined;
+        }
+      };
+
+      let controller: AbortController | undefined;
+      let forceNext = false;
+      onCleanup(() => controller?.abort());
+
       const [data, { refetch }] = createResource(
-        () => props.session().key,
+        () => `${props.session().key}\0${updatedOf(props.session()) ?? 0}`,
         async () => {
+          controller?.abort();
+          controller = new AbortController();
           const session = props.session();
-          return loadMessages(session.server.client, session.id);
+          const force = forceNext;
+          forceNext = false;
+          return loadMessages(session.server.client, session.id, {
+            cacheKey: session.key,
+            updated: updatedOf(session),
+            signal: controller.signal,
+            force,
+          });
         },
       );
 
@@ -381,7 +755,7 @@ export default Plugin.define({
         on(
           () => props.session().key,
           () => {
-            setMediaLimit(PAGE);
+            setMediaPage(1);
             setFileLimit(PAGE);
             setLinkLimit(PAGE);
             setTab("media");
@@ -393,53 +767,99 @@ export default Plugin.define({
       const media = createMemo(() => data()?.media ?? []);
       const files = createMemo(() => data()?.files ?? []);
       const links = createMemo(() => data()?.links ?? []);
-      const mediaShown = createMemo(() => media().slice(0, mediaLimit()));
+      const mediaPages = createMemo(() => Math.max(1, Math.ceil(media().length / MEDIA_PAGE)));
+      const mediaShown = createMemo(() => {
+        const page = Math.min(mediaPage(), mediaPages());
+        return media().slice((page - 1) * MEDIA_PAGE, page * MEDIA_PAGE);
+      });
       const filesShown = createMemo(() => files().slice(0, fileLimit()));
       const linksShown = createMemo(() => links().slice(0, linkLimit()));
+
+      // A shrinking media list can leave the page past the end.
+      createEffect(() => {
+        const pages = mediaPages();
+        if (mediaPage() > pages) setMediaPage(pages);
+      });
 
       const fail = (description: string) => {
         ctx.toast.show({ title: "Can't open this attachment", description, variant: "error" });
       };
 
-      const openAttachment = (item: Attachment) => {
-        const session = props.session();
-        if (item.path) {
-          if (ctx.desktop) {
-            void ctx.desktop.launch(item.path).catch((error: unknown) => fail(errorText(error)));
-            return;
-          }
-          fail("This build has no desktop file opener.");
+      const revealItem = (item: Attachment) => {
+        if (!item.path) {
+          fail("The message didn't carry a file path.");
           return;
         }
+        const desktop = ctx.desktop;
+        if (!desktop) {
+          fail("This build has no Finder reveal.");
+          return;
+        }
+        void desktop
+          .reveal(item.path)
+          .then((shown) => {
+            if (!shown) fail("Finder couldn't reveal " + item.path);
+          })
+          .catch((error: unknown) => fail(errorText(error)));
+      };
 
-        const target = item.url;
-        if (!target) {
-          fail("The message didn't carry a path or URL.");
+      const jumpToMessage = (messageID: string | undefined) => {
+        if (!messageID) return;
+        const session = props.session();
+        ctx.tabs.open({ server: session.server.id, id: session.id }, { focus: true });
+        void revealMessage(session.id, messageID);
+      };
+
+      const openRemote = (item: Attachment, serverUrl: string) => {
+        const target = remoteTarget(item, serverUrl);
+        if (target) ctx.system.openExternal(target);
+      };
+
+      const openAttachment = (item: Attachment) => {
+        if (item.path) {
+          revealItem(item);
           return;
         }
-        if (/^https?:\/\//i.test(target)) {
+        const target = remoteTarget(item, props.session().server.url);
+        if (target) {
           ctx.system.openExternal(target);
           return;
         }
-        if (target.startsWith("file://")) {
-          const path = filePathOf(target);
-          if (path && ctx.desktop) {
-            void ctx.desktop.launch(path).catch((error: unknown) => fail(errorText(error)));
-            return;
-          }
-          fail("This build has no desktop file opener.");
+        if (item.messageID) {
+          jumpToMessage(item.messageID);
           return;
         }
-        const hash = mediaHash(target);
-        if (hash) {
-          ctx.system.openExternal(session.server.url.replace(/\/+$/, "") + "/api/experimental/media/" + hash);
+        fail("It is inline in the message and has no file path to open.");
+      };
+
+      /** Inline bytes with nowhere on disk are a chat item: jump there. Everything else previews. */
+      const openMedia = (item: Attachment) => {
+        if (!item.path && !remoteTarget(item, props.session().server.url) && item.messageID) {
+          jumpToMessage(item.messageID);
           return;
         }
-        if (target.startsWith("data:")) {
-          fail("It is inline in the message and has no file path to open.");
-          return;
-        }
-        fail("The attachment has no openable location.");
+        openLightbox(item);
+      };
+
+      const openLightbox = (item: Attachment) => {
+        const items = media();
+        if (!items.length) return;
+        const start = Math.max(0, items.findIndex((entry) => entry.key === item.key));
+        const serverUrl = props.session().server.url;
+        ctx.dialogs.open((dialog) => (
+          <Lightbox
+            items={items}
+            index={start}
+            serverUrl={serverUrl}
+            onClose={() => dialog.close()}
+            onReveal={(picked) => revealItem(picked)}
+            onOpen={(picked) => openRemote(picked, serverUrl)}
+            onJump={(messageID) => {
+              dialog.close();
+              jumpToMessage(messageID);
+            }}
+          />
+        ));
       };
 
       const tabs: { id: TabId; label: string; count: () => number }[] = [
@@ -469,7 +889,16 @@ export default Plugin.define({
               )}
             </For>
             <span style={{ flex: "1" }} />
-            <button type="button" onClick={() => void refetch()} title="Refresh" aria-label="Refresh" style={iconButton}>
+            <button
+              type="button"
+              onClick={() => {
+                forceNext = true;
+                void refetch();
+              }}
+              title="Refresh"
+              aria-label="Refresh"
+              style={iconButton}
+            >
               ↻
             </button>
           </div>
@@ -478,7 +907,7 @@ export default Plugin.define({
             <Show when={data.loading}>
               <p style={loadingStyle}>Loading…</p>
             </Show>
-            <Show when={data.error}>
+            <Show when={data.error && (data.error as Error)?.name !== "AbortError"}>
               <p style={errorStyle}>{errorText(data.error)}</p>
             </Show>
 
@@ -491,14 +920,18 @@ export default Plugin.define({
                         <MediaTile
                           item={item}
                           src={sourceOf(item, props.session().server.url)}
-                          onOpen={() => openAttachment(item)}
+                          onOpen={() => openMedia(item)}
                         />
                       )}
                     </For>
                   </div>
-                  <Show when={media().length > mediaLimit()}>
-                    <ShowMore total={media().length} shown={mediaLimit()} onClick={() => setMediaLimit(mediaLimit() + PAGE)} />
-                  </Show>
+                  <MediaPager
+                    page={Math.min(mediaPage(), mediaPages())}
+                    pages={mediaPages()}
+                    total={media().length}
+                    onPrev={() => setMediaPage(Math.max(1, mediaPage() - 1))}
+                    onNext={() => setMediaPage(Math.min(mediaPages(), mediaPage() + 1))}
+                  />
                 </Show>
               </Show>
 
@@ -549,12 +982,12 @@ export default Plugin.define({
     ctx.add(Panel, {
       id: TAB,
       region: "side",
-      width: "narrow",
+      width: 340,
       mobile: {
         get title() {
           return ctx.t("title");
         },
-        order: 25,
+        order: 125,
         kind: "menu",
         icon: "photo",
       },
@@ -568,7 +1001,7 @@ export default Plugin.define({
       title: ctx.t("title"),
       description: ctx.t("description"),
       icon: "photo",
-      order: 25,
+      order: 125,
       run: () => {
         const current = ctx.sessions.current();
         if (!current) return;

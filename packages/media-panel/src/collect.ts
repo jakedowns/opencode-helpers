@@ -34,6 +34,8 @@ export interface Attachment {
   readonly path?: string;
   /** What to put in an img or video element: a data: URL, http(s), or a file: URL. */
   readonly src?: string;
+  /** The message this came from, so an inline item can jump back to it. */
+  readonly messageID?: string;
   readonly createdAt: number;
 }
 
@@ -44,6 +46,8 @@ export interface LinkItem {
   readonly domain: string;
   /** path + query + hash, for the second line of a row. */
   readonly path: string;
+  /** The message this came from, for a jump back to the chat. */
+  readonly messageID?: string;
   readonly createdAt: number;
 }
 
@@ -239,13 +243,20 @@ function dataUrlInfo(value: string | undefined): { mime?: string; size?: number 
   const comma = value.indexOf(",");
   if (comma < 0) return {};
   const meta = value.slice(5, comma);
-  const payload = value.slice(comma + 1);
   const mime = meta.split(";")[0]?.toLowerCase() || undefined;
   const base64 = /;base64/i.test(meta);
-  const size = base64
-    ? Math.max(0, Math.floor((payload.length * 3) / 4) - (payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0))
-    : payload.length;
+  // Length only: slicing the payload just to measure it copies the whole image.
+  const length = value.length - comma - 1;
+  const pad = base64 ? (value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0) : 0;
+  const size = base64 ? Math.max(0, Math.floor((length * 3) / 4) - pad) : length;
   return { ...(mime ? { mime } : {}), ...(size > 0 ? { size } : {}) };
+}
+
+/** A raw base64 payload (no `data:` prefix), sized without decoding it. */
+function base64Info(value: string): { size?: number } {
+  const pad = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
+  const size = Math.max(0, Math.floor((value.length * 3) / 4) - pad);
+  return size > 0 ? { size } : {};
 }
 
 function fingerprint(value: string): string {
@@ -274,7 +285,7 @@ function kindOf(mime: string, name: string): AttachmentKind {
   return "file";
 }
 
-function addAttachment(raw: unknown, at: number, out: Attachment[]): void {
+function addAttachment(raw: unknown, at: number, messageID: string | undefined, out: Attachment[]): void {
   const part = obj(raw);
   if (!part) return;
 
@@ -284,20 +295,23 @@ function addAttachment(raw: unknown, at: number, out: Attachment[]): void {
   const data = str(part.data);
   const declaredMime = (str(part.mime) ?? str(part.mediaType) ?? str(part.media_type) ?? "").toLowerCase();
   const explicitName = str(part.name) ?? str(part.filename) ?? str(part.fileName);
-  const path = pathOf(sourceUri) ?? pathOf(rawUri);
+  // A tool file can carry an absolute name with a data: or media: uri. That name is the file on disk.
+  const namePath =
+    explicitName && (explicitName.startsWith("/") || /^[A-Za-z]:[\\/]/.test(explicitName)) ? explicitName : undefined;
+  const path = pathOf(sourceUri) ?? pathOf(rawUri) ?? namePath;
   const remote = httpUrlOf(sourceUri) ?? httpUrlOf(rawUri);
   const media = mediaRefOf(sourceUri) ?? mediaRefOf(rawUri);
   const uriName = rawUri && !rawUri.startsWith("media:") && !rawUri.startsWith("data:") ? basename(rawUri) : "";
-  const earlyName = explicitName || (path ? tail(path) : "") || uriName;
+  // With a path, the file's own basename is the display name; otherwise keep whatever the part called it.
+  const earlyName = (path ? tail(path) : "") || explicitName || uriName;
   const hintedMime = declaredMime || MIME_BY_EXT[extension(earlyName)] || "";
-  const dataUrl = data
-    ? data.startsWith("data:")
-      ? data
-      : "data:" + (hintedMime || "application/octet-stream") + ";base64," + data
-    : rawUri?.startsWith("data:")
-      ? rawUri
-      : undefined;
-  const inline = dataUrlInfo(dataUrl);
+  // Keep the source string; only build the full data: URL when the tile needs it.
+  const inlineData = data ?? (rawUri?.startsWith("data:") ? rawUri : undefined);
+  const inline: { mime?: string; size?: number } = inlineData?.startsWith("data:")
+    ? dataUrlInfo(inlineData)
+    : inlineData
+      ? base64Info(inlineData)
+      : {};
   const provisionalMime = declaredMime || inline.mime || hintedMime;
   const name = earlyName || defaultName(provisionalMime);
   const mime = (provisionalMime || "application/octet-stream").toLowerCase();
@@ -306,19 +320,28 @@ function addAttachment(raw: unknown, at: number, out: Attachment[]): void {
     ? "path:" + path
     : remote || media
       ? "url:" + (remote ?? media)
-      : "inline:" + mime + ":" + name + ":" + fingerprint(dataUrl ?? data ?? "");
-  const src = dataUrl ?? remote ?? pathToFileUrl(path);
+      : "inline:" + mime + ":" + name + ":" + fingerprint(inlineData ?? "");
+  const kind = kindOf(mime, name);
+  const dataUrl = inlineData
+    ? inlineData.startsWith("data:")
+      ? inlineData
+      : "data:" + (declaredMime || hintedMime || "application/octet-stream") + ";base64," + inlineData
+    : undefined;
+  // Files never render in the grid, so they don't carry a copy of their bytes.
+  // A media: ref prefers the server's bytes for the thumbnail; the path is for reveal.
+  const src = kind === "file" ? remote ?? pathToFileUrl(path) : dataUrl ?? remote ?? (media ? undefined : pathToFileUrl(path));
   const url = remote ?? media ?? pathToFileUrl(path) ?? dataUrl;
 
   out.push({
     key,
-    kind: kindOf(mime, name),
+    kind,
     name,
     mime,
     ...(size && size > 0 ? { size } : {}),
     ...(url ? { url } : {}),
     ...(path ? { path } : {}),
     ...(src ? { src } : {}),
+    ...(messageID ? { messageID } : {}),
     createdAt: at,
   });
 }
@@ -350,7 +373,7 @@ function trimUrl(value: string): string {
   }
 }
 
-function addLink(raw: string, at: number, out: LinkItem[]): void {
+function addLink(raw: string, at: number, messageID: string | undefined, out: LinkItem[]): void {
   const trimmed = trimUrl(raw);
   let url: URL;
   try {
@@ -365,18 +388,19 @@ function addLink(raw: string, at: number, out: LinkItem[]): void {
     url: url.href,
     domain: url.host,
     path: (url.pathname || "/") + url.search + url.hash,
+    ...(messageID ? { messageID } : {}),
     createdAt: at,
   });
 }
 
-function linksFromText(text: string, at: number, out: LinkItem[]): void {
+function linksFromText(text: string, at: number, messageID: string | undefined, out: LinkItem[]): void {
   for (const match of text.matchAll(URL_PATTERN)) {
     const value = match[0];
-    if (value) addLink(value, at, out);
+    if (value) addLink(value, at, messageID, out);
   }
 }
 
-function collectPart(raw: unknown, fallbackAt: number, out: Attachment[], links: LinkItem[], depth: number): void {
+function collectPart(raw: unknown, fallbackAt: number, messageID: string | undefined, out: Attachment[], links: LinkItem[], depth: number): void {
   const part = obj(raw);
   if (!part || depth > 3) return;
 
@@ -387,18 +411,18 @@ function collectPart(raw: unknown, fallbackAt: number, out: Attachment[], links:
 
   if (type === "text" || (!type && str(part.text))) {
     const text = str(part.text);
-    if (text) linksFromText(text, at, links);
+    if (text) linksFromText(text, at, messageID, links);
     return;
   }
 
   if (type === "file" || type === "image" || type === "video" || type === "audio" || type === "document") {
-    addAttachment(part, at, out);
+    addAttachment(part, at, messageID, out);
     return;
   }
 
   if (type === "url" || type === "link") {
     const url = str(part.url) ?? str(part.href);
-    if (url) addLink(url, at, links);
+    if (url) addLink(url, at, messageID, links);
     return;
   }
 
@@ -409,11 +433,11 @@ function collectPart(raw: unknown, fallbackAt: number, out: Attachment[], links:
       const itemType = str(item?.type);
       if (itemType === "text") {
         const text = str(item?.text);
-        if (text) linksFromText(text, at, links);
+        if (text) linksFromText(text, at, messageID, links);
       } else if (itemType === "file") {
-        addAttachment(item, at, out);
+        addAttachment(item, at, messageID, out);
       } else {
-        collectPart(content, at, out, links, depth + 1);
+        collectPart(content, at, messageID, out, links, depth + 1);
       }
     }
     return;
@@ -421,25 +445,26 @@ function collectPart(raw: unknown, fallbackAt: number, out: Attachment[], links:
 
   // Unknown part: take whatever looks like a text, an attachment or a nested part.
   const text = str(part.text);
-  if (text) linksFromText(text, at, links);
+  if (text) linksFromText(text, at, messageID, links);
   if (part.data !== undefined || part.uri !== undefined || part.url !== undefined || part.mime !== undefined) {
-    addAttachment(part, at, out);
+    addAttachment(part, at, messageID, out);
   }
-  for (const content of arr(part.content)) collectPart(content, at, out, links, depth + 1);
+  for (const content of arr(part.content)) collectPart(content, at, messageID, out, links, depth + 1);
 }
 
 function collectMessage(raw: unknown, out: Attachment[], links: LinkItem[]): void {
   const message = obj(raw);
   if (!message) return;
 
+  const messageID = str(message.id);
   const at = timeOf(obj(message.time)?.created, message.created, message.at);
   const text = str(message.text);
-  if (text) linksFromText(text, at, links);
+  if (text) linksFromText(text, at, messageID, links);
 
-  for (const file of arr(message.files)) addAttachment(file, at, out);
+  for (const file of arr(message.files)) addAttachment(file, at, messageID, out);
 
-  for (const part of arr(message.content)) collectPart(part, at, out, links, 0);
-  for (const part of arr(message.parts)) collectPart(part, at, out, links, 0);
+  for (const part of arr(message.content)) collectPart(part, at, messageID, out, links, 0);
+  for (const part of arr(message.parts)) collectPart(part, at, messageID, out, links, 0);
 }
 
 function newestFirst<T extends { readonly createdAt: number }>(items: readonly T[]): T[] {
@@ -470,25 +495,175 @@ export function collect(messages: readonly unknown[]): Collected {
   };
 }
 
+/* ---------- cache and incremental scans ---------- */
+
+interface CacheEntry {
+  /** The session's `time.updated` when it was scanned, the cheap last-modified stamp. */
+  readonly updated: number | undefined;
+  /** The newest message id, so a one-page check can skip the parse entirely. */
+  readonly head: string;
+  /** Every message id already seen, the boundary an incremental walk stops at. */
+  readonly ids: Set<string>;
+  readonly data: Collected;
+  at: number;
+}
+
+/** The last scan per session, keyed by `MountedSession.key` (server id + session id). */
+const CACHE = new Map<string, CacheEntry>();
+const CACHE_MAX = 2;
+
+function pruneCache(): void {
+  if (CACHE.size <= CACHE_MAX) return;
+  const entries = [...CACHE.entries()].sort((left, right) => left[1].at - right[1].at);
+  for (const [key] of entries.slice(0, CACHE.size - CACHE_MAX)) CACHE.delete(key);
+}
+
+export interface LoadOptions {
+  readonly signal?: AbortSignal;
+  /** `MountedSession.key`, so a switch back to the same session is free. */
+  readonly cacheKey?: string;
+  /** The session's `time.updated`, read from the app's synced session list. */
+  readonly updated?: number;
+  /** Ignore the cache and walk the whole session again. */
+  readonly force?: boolean;
+  /** Messages per idle tick while parsing. Defaults to 100. */
+  readonly chunk?: number;
+}
+
+function idOf(value: unknown): string | undefined {
+  return str(obj(value)?.id);
+}
+
+function aborted(): never {
+  throw new DOMException("The panel closed before the scan finished", "AbortError");
+}
+
+/** Hand the frame back between chunks, so a large session never blocks a switch. */
+function nextTick(): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    // An idle callback is polite, but a background window can throttle it to
+    // once a second; the timer keeps a long scan moving at a steady pace.
+    const timer = setTimeout(finish, 8);
+    if (typeof requestIdleCallback === "function") {
+      requestIdleCallback(() => {
+        clearTimeout(timer);
+        finish();
+      }, { timeout: 50 });
+    }
+  });
+}
+
+/**
+ * The same collection as `collect`, in chunks: the panel stays responsive and
+ * an abort from a session switch is noticed between chunks.
+ */
+export async function collectAsync(
+  messages: readonly unknown[],
+  options: { readonly signal?: AbortSignal; readonly chunk?: number } = {},
+): Promise<Collected> {
+  const attachments: Attachment[] = [];
+  const links: LinkItem[] = [];
+  const chunk = Math.max(1, options.chunk ?? 100);
+  for (let index = 0; index < messages.length; index += 1) {
+    if (options.signal?.aborted) aborted();
+    collectMessage(messages[index], attachments, links);
+    if ((index + 1) % chunk === 0) await nextTick();
+  }
+  return {
+    media: dedupe(attachments.filter((item) => item.kind !== "file")),
+    files: dedupe(attachments.filter((item) => item.kind === "file")),
+    links: dedupe(links),
+    messages: messages.length,
+    truncated: false,
+  };
+}
+
+function mergeItems<T extends { readonly key: string; readonly createdAt: number }>(older: readonly T[], newer: readonly T[]): T[] {
+  return dedupe([...newer, ...older]);
+}
+
+/** A scan of the newest messages laid over the last complete one: deduped, newest first. */
+export function mergeCollected(older: Collected, newer: Collected, messages: number, truncated: boolean): Collected {
+  return {
+    media: mergeItems(older.media, newer.media),
+    files: mergeItems(older.files, newer.files),
+    links: mergeItems(older.links, newer.links),
+    messages,
+    truncated: truncated || older.truncated,
+  };
+}
+
+/** A scan from an earlier visit, while the session's `time.updated` still matches. */
+export function cachedCollection(cacheKey: string, updated?: number): Collected | undefined {
+  const hit = CACHE.get(cacheKey);
+  if (!hit) return undefined;
+  if (updated !== undefined && hit.updated !== undefined && updated === hit.updated) {
+    hit.at = Date.now();
+    return hit.data;
+  }
+  return undefined;
+}
+
 /**
  * Read a session's messages newest-first, 200 at a time, and collect what the
  * panel shows. Ten pages (2,000 messages) is the ceiling; beyond it truncated
- * says older messages were not walked. Inline media is read, so a huge session
- * of screenshots is fetched, not skipped.
+ * says older messages were not walked.
+ *
+ * A scan is cached by session. When `updated` still matches, no request is
+ * made. When it moved, the walk stops at the newest message id it already saw,
+ * so only the new messages are parsed; the older collection is merged in. The
+ * parse yields between chunks, and the signal aborts a scan from an abandoned
+ * panel switch.
  */
-export async function loadMessages(client: MessageClient, sessionID: string, signal?: AbortSignal): Promise<Collected> {
-  const messages: unknown[] = [];
+export async function loadMessages(client: MessageClient, sessionID: string, options: LoadOptions = {}): Promise<Collected> {
+  const key = options.cacheKey;
+  const stored = key ? CACHE.get(key) : undefined;
+  const force = options.force === true;
+  // A revert or a rewrite can move `updated` backwards: that is not something
+  // an incremental merge can trust, so it starts over.
+  const reverted =
+    stored !== undefined &&
+    options.updated !== undefined &&
+    stored.updated !== undefined &&
+    options.updated < stored.updated;
+  const cached = force || reverted ? undefined : stored;
+
+  if (cached && options.updated !== undefined && cached.updated !== undefined && options.updated === cached.updated) {
+    cached.at = Date.now();
+    return cached.data;
+  }
+
+  const known = cached?.ids;
+  const fresh: unknown[] = [];
+  let head = "";
   let cursor: string | undefined;
   let truncated = false;
+  let reached = false;
   const maxPages = 10;
 
   for (let page = 0; page < maxPages; page += 1) {
+    if (options.signal?.aborted) aborted();
     const result = await client.message.list(
       { sessionID, limit: 200, ...(cursor ? { cursor } : { order: "desc" as const }) },
-      signal ? { signal } : undefined,
+      options.signal ? { signal: options.signal } : undefined,
     );
     const batch = Array.isArray(result.data) ? result.data : [];
-    messages.push(...batch);
+    for (const message of batch) {
+      const id = idOf(message);
+      if (!head) head = id ?? "";
+      if (known && id && known.has(id)) {
+        reached = true;
+        break;
+      }
+      fresh.push(message);
+    }
+    if (reached) break;
     const next = result.cursor?.next ?? undefined;
     if (!next) break;
     if (page === maxPages - 1) {
@@ -498,5 +673,27 @@ export async function loadMessages(client: MessageClient, sessionID: string, sig
     cursor = next;
   }
 
-  return { ...collect(messages), truncated };
+  // Nothing new above the cached head: the one-page check was enough.
+  if (cached && !fresh.length && head && head === cached.head) {
+    cached.at = Date.now();
+    return cached.data;
+  }
+
+  const parsed = await collectAsync(fresh, { signal: options.signal, chunk: options.chunk });
+  const result: Collected =
+    cached && cached.ids.size
+      ? mergeCollected(cached.data, parsed, cached.data.messages + parsed.messages, truncated)
+      : { ...parsed, truncated };
+
+  if (key) {
+    const ids = new Set<string>(cached?.ids ?? []);
+    for (const message of fresh) {
+      const id = idOf(message);
+      if (id) ids.add(id);
+    }
+    CACHE.set(key, { updated: options.updated, head: head || cached?.head || "", ids, data: result, at: Date.now() });
+    pruneCache();
+  }
+
+  return result;
 }
