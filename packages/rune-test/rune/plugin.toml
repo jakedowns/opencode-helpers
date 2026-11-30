@@ -1,0 +1,5 @@
+id = "rune-test"
+name = "Rune test bench"
+version = "1.0.0"
+contract = "1.0"
+description = "Luau in a panel: knock the blocks out of the E, run Luau demos, and poke Rune's own surfaces"
