@@ -1,0 +1,5 @@
+id = "jakedowns-themes"
+name = "Themes"
+version = "1.0.0"
+contract = "1.0"
+description = "A gallery of curator-contributed themes; picking one happens in Settings › Appearance"
