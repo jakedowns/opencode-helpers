@@ -4,3 +4,5 @@ dist/
 .env
 .DS_Store
 .dev/
+# Snippets the rune-test panel writes into the session folder when you press Run.
+.rune-test/
