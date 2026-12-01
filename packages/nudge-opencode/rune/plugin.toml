@@ -1,0 +1,5 @@
+id = "jakedowns-nudges"
+name = "Nudges"
+version = "1.0.0"
+contract = "1.0"
+description = "Nudge fires, gate decisions, and mute state, as a compact panel"
