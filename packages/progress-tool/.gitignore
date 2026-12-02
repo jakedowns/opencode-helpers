@@ -1,0 +1,9 @@
+node_modules/
+build/
+*.tgz
+.DS_Store
+
+# The desktop GUI bundle is loaded at runtime, so dist/ is committed.
+# The monorepo root ignores dist/, so these need `git add -f` once:
+#   git add -f packages/progress-tool/dist/gui-experimental.cjs packages/progress-tool/dist/tui.js
+dist/*.map
