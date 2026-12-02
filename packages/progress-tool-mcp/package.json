@@ -1,0 +1,52 @@
+{
+  "name": "@jakedowns/progress-tool-mcp",
+  "version": "2.12.0",
+  "description": "MCP server and zero-token-burn out-of-band relay for agent progress reporting (progress, list, progress-relay, progress-emit)",
+  "main": "index.js",
+  "type": "commonjs",
+  "bin": {
+    "progress-mcp-server": "index.js",
+    "progress-relay": "progress-relay.js",
+    "progress-emit": "progress-emit.js"
+  },
+  "files": [
+    "index.js",
+    "state-store.js",
+    "task-list.js",
+    "relay.js",
+    "report.js",
+    "progress-relay.js",
+    "progress-emit.js",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "prepublishOnly": "npm test"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "license": "MIT",
+  "author": "Jake Downs <mail@jakedowns.com>",
+  "homepage": "https://github.com/jakedowns/opencode-helpers/tree/main/packages/progress-tool-mcp#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jakedowns/opencode-helpers.git",
+    "directory": "packages/progress-tool-mcp"
+  },
+  "bugs": {
+    "url": "https://github.com/jakedowns/opencode-helpers/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "progress",
+    "progress-relay",
+    "telemetry",
+    "osc-9-4",
+    "agents"
+  ]
+}
