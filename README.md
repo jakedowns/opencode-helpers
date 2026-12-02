@@ -9,6 +9,8 @@ monorepo
 | [<img src="https://cdn.simpleicons.org/npm/CB3837" width="14" height="14" alt="npm">`@jakedowns/opencode-nudge-core`](https://www.npmjs.com/package/@jakedowns/opencode-nudge-core) | Pure nudge policy, rules, matcher, scheduler, wording pools |
 | [<img src="https://cdn.simpleicons.org/npm/CB3837" width="14" height="14" alt="npm">`@jakedowns/opencode-nudge`](https://www.npmjs.com/package/@jakedowns/opencode-nudge) | OpenCode host adapter: hooks, shared state, one `nudge` key/tool |
 | [<img src="https://cdn.simpleicons.org/npm/CB3837" width="14" height="14" alt="npm">`@jakedowns/assistant-voice-opencode-plugin`](https://www.npmjs.com/package/@jakedowns/assistant-voice-opencode-plugin) | Local Piper TTS: voice tools, auto-speak, GUI/TUI panels, host/client modes |
+| [<img src="https://cdn.simpleicons.org/npm/CB3837" width="14" height="14" alt="npm">`@jakedowns/progress-tool-opencode-plugin`](https://www.npmjs.com/package/@jakedowns/progress-tool-opencode-plugin) | Native progress indicators for the TUI and desktop GUI, plus an out-of-band relay for zero-token long-running command telemetry (`packages/progress-tool`) |
+| [<img src="https://cdn.simpleicons.org/npm/CB3837" width="14" height="14" alt="npm">`@jakedowns/progress-tool-mcp`](https://www.npmjs.com/package/@jakedowns/progress-tool-mcp) | The `progress`/`list` MCP server and the `progress-relay`/`progress-emit` CLIs that the plugin drives (`packages/progress-tool-mcp`) |
 | `@jakedowns/opencode-agentbook` | Agentbook panel for OpenCode Desktop: a session's thread beside the conversation |
 | `@jakedowns/opencode-search` | Find a past session by what was said in it: `/search-messages` over the local full-text index |
 | `@jakedowns/opencode-media-panel` | Media panel for OpenCode Desktop: the session's images, files and links, beside the conversation |
@@ -40,9 +42,11 @@ Rune asks to enable each plugin once and remembers its files' SHA-256; `opencode
 --plugin-index` lists what loaded. Ids never take a built-in's: `review` ships as
 `jakedowns-inbox`.
 
-Consumers: 
+Consumers:
 
-- [`@jakedowns/progress-tool-opencode-plugin`](https://www.npmjs.com/package/@jakedowns/progress-tool-opencode-plugin) uses the voice plugin (`packages/audio-tool`, also reachable via a relative symlink as-needed)
+- [`@jakedowns/progress-tool-opencode-plugin`](https://www.npmjs.com/package/@jakedowns/progress-tool-opencode-plugin)
+  (`packages/progress-tool`) uses the voice plugin (`packages/audio-tool`, also
+  reachable via a relative symlink as-needed)
 
 `packages/audio-tool` deliberately has **no `exports` map**: its package name is
 for npm workspaces, while OpenCode discovers its `index.ts` / `tui.js` /
