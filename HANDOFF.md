@@ -1,4 +1,4 @@
-# opencode-helpers — handoff for Gsimone
+# opencode-helpers — handoff
 
 A monorepo of small extensions for **OpenCode Desktop**: side panels, a TUI command or two, and
 three pieces of infrastructure. Each package is independent — its own `package.json`, a Vite build
