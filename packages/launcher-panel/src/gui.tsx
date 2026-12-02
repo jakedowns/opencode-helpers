@@ -8,12 +8,67 @@
  * a larger, labelled target.
  */
 
-import { createMemo, For, Show } from "solid-js";
-import { MenuItem, Panel, Plugin, type PanelTab, type SessionPanelMenuItem } from "@opencode/plugin/gui";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import {
+  Command,
+  MenuItem,
+  Panel,
+  Plugin,
+  Registry,
+  type IconName,
+  type PanelTab,
+} from "@opencode/plugin/gui";
 
 const TAB = "launcher";
 const ICON = "dot-grid" as const;
 const ORDER = 100;
+
+/**
+ * The handoff between this page and the other helper panels. Each package adds
+ * a tile here and, while `LauncherOwner` says this page owns the New tab view,
+ * withdraws its own `session.panel` row. The ids are fixed, so neither side
+ * imports the other (and a package installed without the launcher still shows
+ * its New tab row).
+ */
+type LauncherTile = {
+  /** Unique across packages, e.g. `"review"`. */
+  readonly id: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly icon: IconName;
+  readonly order: number;
+  /** The tile's tab is already open; draws the dot. */
+  readonly opened: boolean;
+  run(): void;
+};
+type LauncherOwner = {
+  /** This page lists the tiles itself, so packages withdraw their own rows. */
+  readonly ownsNewTab: boolean;
+};
+const LauncherTiles = Registry.define<LauncherTile>("@jakedowns/opencode-launcher-panel.tiles");
+const LauncherOwner = Registry.define<LauncherOwner>("@jakedowns/opencode-launcher-panel.owner");
+
+/**
+ * Optional runtime config, so pinning and auto-open can be tried without a
+ * rebuild. Set it from the palette ("Launcher: pin the tab", "Launcher: open on
+ * every session") or by hand, then reload:
+ *
+ *   localStorage["opencode-helpers:launcher"] = '{"pin":true,"autoOpen":true}'
+ */
+const CONFIG_KEY = "opencode-helpers:launcher";
+type LauncherConfig = { readonly pin?: boolean; readonly autoOpen?: boolean };
+
+function readConfig(): LauncherConfig {
+  try {
+    const raw = localStorage.getItem(CONFIG_KEY);
+    const value: unknown = raw ? JSON.parse(raw) : undefined;
+    if (!value || typeof value !== "object") return {};
+    const config = value as LauncherConfig;
+    return { pin: config.pin === true, autoOpen: config.autoOpen === true };
+  } catch {
+    return {};
+  }
+}
 
 const muted = { color: "rgba(127,127,127,1)", opacity: "0.9" } as const;
 
@@ -25,6 +80,24 @@ export default Plugin.define({
     },
   },
   setup(ctx) {
+    const [config, setConfig] = createSignal(readConfig());
+    const pin = () => config().pin === true;
+    const autoOpen = () => config().autoOpen === true;
+    const saveConfig = (patch: LauncherConfig) => {
+      const next = { ...config(), ...patch };
+      setConfig(next);
+      try {
+        localStorage.setItem(CONFIG_KEY, JSON.stringify(next));
+      } catch {
+        // Private mode or a full quota: the toggle still applies to this window.
+      }
+    };
+    const syncConfig = (event: StorageEvent) => {
+      if (event.key === CONFIG_KEY) setConfig(readConfig());
+    };
+    window.addEventListener("storage", syncConfig);
+    onCleanup(() => window.removeEventListener("storage", syncConfig));
+
     const tab: PanelTab = {
       id: TAB,
       get title() {
@@ -32,14 +105,37 @@ export default Plugin.define({
       },
       closable: "compact",
       fallback: true,
+      get pinned() {
+        return pin();
+      },
     };
 
+    // Open once per session in this window. The guard keeps a manual close from
+    // reopening it on every layout change.
+    const autoOpened = new Set<string>();
+    createEffect(() => {
+      if (!autoOpen()) return;
+      const current = ctx.sessions.current();
+      if (!current || autoOpened.has(current.key)) return;
+      autoOpened.add(current.key);
+      if (ctx.layout.state(`${ctx.id}:${TAB}`, current) === "closed") {
+        ctx.layout.open(`${ctx.id}:${TAB}`, current, { tab: "select", background: true });
+      }
+    });
+
     function Body() {
-      // `side.menu` is already in `order`; leave the launcher itself out so it
-      // does not offer to open the page it is on.
-      const items = createMemo<readonly SessionPanelMenuItem[]>(() =>
-        ctx.layout.side.menu().filter((item) => item.title !== ctx.t("title")),
-      );
+      // Our own tiles come from the Launcher registry: each package withdraws
+      // its `session.panel` row while this page owns the New tab view. The
+      // host's own rows (Review, Browser, Terminal, Open file) and any package
+      // that publishes no tile still come from `side.menu`.
+      const items = createMemo(() => {
+        const own = ctx.list(LauncherTiles);
+        const titles = new Set(own.map((tile) => tile.title));
+        const host = ctx.layout.side.menu().filter(
+          (item) => item.title !== ctx.t("title") && !titles.has(item.title),
+        );
+        return [...own, ...host].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+      });
 
       return (
         <div style={{ display: "flex", "flex-direction": "column", height: "100%", "min-height": "0", "font-size": "13px", "line-height": "1.4" }}>
@@ -166,6 +262,10 @@ export default Plugin.define({
       );
     }
 
+    // While this page is loaded, the other helper packages withdraw their own
+    // `session.panel` rows and publish their tiles to `LauncherTiles` instead.
+    ctx.add(LauncherOwner, { ownsNewTab: true });
+
     ctx.add(Panel, {
       id: TAB,
       region: "side",
@@ -178,9 +278,34 @@ export default Plugin.define({
         kind: "menu",
         icon: ICON,
       },
-      list: (input) => (input.open.includes(TAB) ? [tab] : []),
+      // A pinned tab is listed whether or not the strip stores it.
+      list: (input) => (pin() || input.open.includes(TAB) ? [tab] : []),
       render: () => <Body />,
     });
+
+    ctx.add(Command, () => ({
+      id: "pin",
+      get title() {
+        return pin() ? "Launcher: unpin the tab" : "Launcher: pin the tab";
+      },
+      description: "Keep the Launcher tab in the side strip",
+      group: "Launcher",
+      run: () => saveConfig({ pin: !pin() }),
+    }));
+
+    ctx.add(Command, () => ({
+      id: "auto-open",
+      get title() {
+        return autoOpen() ? "Launcher: stop opening per session" : "Launcher: open on every session";
+      },
+      description: "Open the Launcher when a session becomes current",
+      group: "Launcher",
+      run: () => {
+        const next = !autoOpen();
+        saveConfig({ autoOpen: next });
+        if (next) autoOpened.clear();
+      },
+    }));
 
     ctx.add(MenuItem, {
       menu: "session.panel",
