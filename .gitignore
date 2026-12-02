@@ -6,3 +6,6 @@ dist/
 .dev/
 # Snippets the rune-test panel writes into the session folder when you press Run.
 .rune-test/
+# progress-tool task-list mirror and per-project state mirror
+tasklist-*.md
+.progress/

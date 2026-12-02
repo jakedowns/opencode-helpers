@@ -1,4 +1,4 @@
-# Publishing the shared nudge packages
+# Publishing the shared packages
 
 Current package names:
 
@@ -6,6 +6,28 @@ Current package names:
 |---|---|---|
 | `@jakedowns/opencode-nudge-core` | `packages/nudge-core` | `nudge-core@0.1.2` |
 | `@jakedowns/opencode-nudge` | `packages/nudge-opencode` | `nudge-opencode@0.1.2` |
+| `@jakedowns/progress-tool-opencode-plugin` | `packages/progress-tool` | `progress-tool@2.28.1` |
+| `@jakedowns/progress-tool-mcp` | `packages/progress-tool-mcp` | `progress-tool-mcp@2.12.0` |
+
+The two progress packages were imported from the standalone
+[jakedowns/progress-tool](https://github.com/jakedowns/progress-tool) repository,
+which is being archived: the names, versions and npm listing are unchanged, only
+the source moved. Their trusted publishers must point at **this** repository
+before the next release (npmjs.com → package → Settings → Trusted publishing →
+Repository: `opencode-helpers`, Workflow: `release.yml`). A local
+`npm publish` from `packages/progress-tool` still works in the meantime if
+the package already exists.
+
+Publishing order for a progress release: the MCP server first
+(`progress-tool-mcp@<version>`), then the plugin (`progress-tool@<version>`),
+because the plugin depends on `@jakedowns/progress-tool-mcp`.
+
+`packages/progress-tool/dist/` (the GUI bundle and the compiled TUI entry) is
+tracked even though the root .gitignore covers `dist/`:
+
+```bash
+git add -f packages/progress-tool/dist/gui-experimental.cjs packages/progress-tool/dist/tui.js
+```
 
 The release workflow is `.github/workflows/release.yml`. It uses npm trusted
 publishing (OIDC), so no `NPM_TOKEN` secret is needed.
@@ -49,6 +71,18 @@ tag workflow.
 
 ## 2. Publish
 
+Progress releases use the same flow, with their own tags:
+
+```bash
+git tag -a progress-tool-mcp@2.12.0 -m "progress-tool-mcp 2.12.0" && git push origin progress-tool-mcp@2.12.0
+# wait for the workflow, then:
+git tag -a progress-tool@2.28.1 -m "progress-tool 2.28.1" && git push origin progress-tool@2.28.1
+```
+
+Bundle builds pick their `-dev` suffix from that tag: a build is a release
+build only when HEAD carries `progress-tool@<package version>`
+(`scripts/dev-version-flag.mjs`).
+
 Core first, adapter second:
 
 ```bash
@@ -66,15 +100,13 @@ npm view @jakedowns/opencode-nudge@0.1.2 version
 
 ## 3. Then the progress plugin
 
-Only after both packages are live:
-
-1. Change `plugin/package.json` dependency from the staged `0.1.0` to the
-   published version.
-2. Run a clean install and the plugin tests.
-3. Publish progress `2.28.0` with `nudgeEngine: "legacy"` default.
-4. Dogfood `"shadow"`, then `"shared"`.
-
-Do not tag a progress release while the dependency is unpublished.
+The plugin depends on `@jakedowns/opencode-nudge` and uses it behind the
+`nudgeEngine` option (default `"legacy"`, then `"shadow"`, then `"shared"`).
+When bumping that dependency in `packages/progress-tool/package.json`, run a
+clean install plus
+`npm test --workspace @jakedowns/progress-tool-opencode-plugin` and only then
+tag `progress-tool@<version>`. Do not tag a progress release while the new
+nudge dependency version is unpublished.
 
 ## Verified
 

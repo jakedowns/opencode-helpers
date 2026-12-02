@@ -45,6 +45,25 @@ path**, not npm. Changes to plugin *code* need a rebuild plus a window reload (�
 entry needs `opencode service restart` — the service reads the plugin list at startup, and
 `opencode reload` does not add plugin code.
 
+## Progress tool
+
+`packages/progress-tool` (the OpenCode plugin) and `packages/progress-tool-mcp` (the `progress`/`list`
+MCP server + `progress-relay`/`progress-emit`) were imported from the now-archived
+`jakedowns/progress-tool` repo. Published names and versions are unchanged — only the source moved.
+Both are npm workspaces, so the plugin's `@jakedowns/progress-tool-mcp` dependency links to the
+local copy once `npm install` has run.
+
+- The plugin's own package root is what the old repo called `plugin/`: `src/`, `dist/`, `test/`,
+  `skills/` live there. `docs/`, `demo/`, `screenshots/`, `launch-gui.sh` and
+  `progress-gui-server.js` came from the old repo root.
+- Its test suite resolves esbuild through `require.resolve`, not `./node_modules/.bin`.
+- Builds stage into `$TMPDIR/opencode/build/progress-gui`; `npm run build:here` is the one that works
+  on this machine (root `node_modules` is Linux-only).
+- `dist/gui-experimental.cjs` and `dist/tui.js` are committed even though the root .gitignore covers
+  `dist/`: `git add -f packages/progress-tool/dist/...`.
+- Release tags are `progress-tool@<version>` and `progress-tool-mcp@<version>`; the `-dev` suffix in
+  the bundles comes from `scripts/dev-version-flag.mjs` matching that tag.
+
 ## Rune variants
 
 Rune does **not** load `gui-experimental` at all ([opencode-rune#1633]); its plugins are Luau

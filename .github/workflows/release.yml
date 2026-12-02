@@ -17,6 +17,8 @@ on:
       - nudge-core@*
       - nudge-opencode@*
       - assistant-voice-opencode-plugin@*
+      - progress-tool@*
+      - progress-tool-mcp@*
   workflow_dispatch:
     inputs:
       tag:
@@ -75,6 +77,16 @@ jobs:
               echo "PACKAGE_NAME=@jakedowns/assistant-voice-opencode-plugin" >> "$GITHUB_ENV"
               echo "EXPECTED_VERSION=${RELEASE_TAG#assistant-voice-opencode-plugin@}" >> "$GITHUB_ENV"
               ;;
+            progress-tool@*)
+              echo "PACKAGE_DIR=packages/progress-tool" >> "$GITHUB_ENV"
+              echo "PACKAGE_NAME=@jakedowns/progress-tool-opencode-plugin" >> "$GITHUB_ENV"
+              echo "EXPECTED_VERSION=${RELEASE_TAG#progress-tool@}" >> "$GITHUB_ENV"
+              ;;
+            progress-tool-mcp@*)
+              echo "PACKAGE_DIR=packages/progress-tool-mcp" >> "$GITHUB_ENV"
+              echo "PACKAGE_NAME=@jakedowns/progress-tool-mcp" >> "$GITHUB_ENV"
+              echo "EXPECTED_VERSION=${RELEASE_TAG#progress-tool-mcp@}" >> "$GITHUB_ENV"
+              ;;
             *)
               echo "::error::Unknown release tag $RELEASE_TAG"
               exit 1
@@ -104,8 +116,13 @@ jobs:
               npm install --prefix "$PACKAGE_DIR" --no-audit --no-fund
               npm run build --prefix "$PACKAGE_DIR"
               ;;
+            @jakedowns/progress-tool-opencode-plugin|@jakedowns/progress-tool-mcp)
+              # Build first: the TUI guard test asserts dist/tui.js exists.
+              npm run build --workspace "$PACKAGE_NAME" --if-present
+              npm test --workspace "$PACKAGE_NAME"
+              ;;
             *)
-              npm test
+              npm test --workspace @jakedowns/opencode-nudge-core --workspace @jakedowns/opencode-nudge
               npm run build --workspace @jakedowns/opencode-nudge-core
               npm run build --workspace @jakedowns/opencode-nudge
               ;;
