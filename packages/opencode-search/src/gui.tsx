@@ -2,7 +2,7 @@
 // finds a session by what was said in it and opens it at the matching message.
 // (⌘P stays the palette.)
 import { For, Show, createEffect, createSignal, onCleanup } from "solid-js"
-import { Command, Plugin } from "@opencode/plugin/gui"
+import { Command, Plugin, Style } from "@opencode/plugin/gui"
 import { Search, type Hit } from "./rpc.ts"
 
 /** The desktop app's own server: the one that runs this plugin and holds the database. */
@@ -25,44 +25,33 @@ export default Plugin.define({
     },
   },
   setup(ctx) {
-    /** The timeline anchors each message as `message-<id>`; that is how the app's own jump scrolls. */
-    const timelineScroller = (): HTMLElement | null => {
-      // Cached timelines stay mounted while another tab is shown: only the one
-      // with a box on screen is the session that was just opened.
-      for (const title of document.querySelectorAll<HTMLElement>("[data-session-title]")) {
-        if (!title.getClientRects().length) continue
-        let node: HTMLElement | null = title
-        while (node) {
-          const overflow = getComputedStyle(node).overflowY
-          if ((overflow === "auto" || overflow === "scroll") && node.scrollHeight > node.clientHeight + 8) return node
-          node = node.parentElement
-        }
-      }
-      return null
-    }
-
+    // The app's text input is a fixed 280px wide box; this one is the dialog's
+    // whole width, like a search field rather than a settings row.
+    ctx.add(
+      Style,
+      '[data-component="text-input-v2"].opencode-search__query { width: 100%; flex: 1 1 auto; }',
+    )
     /**
      * Opens on the message a hit came from rather than the end of the session.
-     * Messages only exist in the DOM once the timeline mounts their page, so
-     * when the anchor is missing this walks back through history (the timeline
-     * loads the page before when it reaches the top) until it appears.
+     * The app already has this as a deep link: the route hash `#message-<id>`
+     * drives the timeline cursor, which seeks history for a message whose page
+     * is not mounted yet. So the plugin sets the hash and only adds the
+     * highlight — no scroll poking of its own.
      */
     const reveal = async (sessionID: string, messageID?: string): Promise<void> => {
       if (!messageID) return
-      const anchor = `message-${messageID}`
-      // Let the picked tab route before reading its timeline.
+      // Let the picked tab route first, or the session's own route would
+      // replace the hash right after we set it.
       for (let tries = 0; tries < 40; tries++) {
         if (ctx.sessions.current()?.id === sessionID) break
         await new Promise((resolve) => setTimeout(resolve, 100))
       }
-      const before = timelineScroller()?.scrollTop ?? 0
+      const hash = `#message-${messageID}`
+      if (location.hash !== hash) location.hash = hash
       const started = Date.now()
-      let height = -1
-      let quiet = 0
-      while (Date.now() - started < 9000) {
-        const element = document.getElementById(anchor)
+      while (Date.now() - started < 10_000) {
+        const element = document.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(messageID)}"]`)
         if (element?.getClientRects().length) {
-          element.scrollIntoView({ block: "center", behavior: "smooth" })
           const outline = element.style.outline
           const offset = element.style.outlineOffset
           element.style.outline = "2px solid rgba(80, 160, 255, 0.9)"
@@ -73,26 +62,8 @@ export default Plugin.define({
           }, 1800)
           return
         }
-        const scroller = timelineScroller()
-        if (!scroller) {
-          await new Promise((resolve) => setTimeout(resolve, 150))
-          continue
-        }
-        if (scroller.scrollTop > 2) {
-          scroller.scrollTop = 0
-          height = scroller.scrollHeight
-          quiet = 0
-        } else if (scroller.scrollHeight === height) {
-          if (++quiet > 10) break
-        } else {
-          height = scroller.scrollHeight
-          quiet = 0
-        }
         await new Promise((resolve) => setTimeout(resolve, 150))
       }
-      // Not mounted, even after loading back: leave the session where it was.
-      const scroller = timelineScroller()
-      if (scroller) scroller.scrollTop = before
     }
 
     /** The picker: a query field with the results under it, filled as it is typed. */
@@ -170,8 +141,12 @@ export default Plugin.define({
             <span style={{ "font-size": "11px", opacity: 0.55 }}>{ctx.t("dialog.hint")}</span>
           }
         >
-          <div onKeyDown={keys} style={{ display: "flex", "flex-direction": "column", gap: "8px", "min-width": "0" }}>
+          <div
+            onKeyDown={keys}
+            style={{ display: "flex", "flex-direction": "column", gap: "8px", "min-width": "0", flex: "1 1 auto" }}
+          >
             <ctx.ui.TextInput
+              class="opencode-search__query"
               label={ctx.t("dialog.query")}
               value={query()}
               onInput={setQuery}
@@ -183,9 +158,8 @@ export default Plugin.define({
                 display: "flex",
                 "flex-direction": "column",
                 gap: "2px",
-                "max-height": "46vh",
+                height: "48vh",
                 "overflow-y": "auto",
-                "min-height": "3rem",
               }}
             >
               <Show when={status() === "error"}>
