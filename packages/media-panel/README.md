@@ -76,6 +76,11 @@ A file a message attached can be deleted later — pasted uploads and tool outpu
 
 Clicking a tile with a path (or a remote URL) opens a dark lightbox: image, video or audio centered, with name, type, size and relative time. ‹ / ›, ArrowLeft/ArrowRight page through the full media list; Escape or a click on the backdrop (never on the panel) closes it. The actions are **Reveal in Finder** (when there is a path), **Open** (http(s)/`media:`), and **Jump to chat** (when the item came from a message).
 
+Two things here are not obvious and cost an afternoon each if missed:
+
+- The app's dialog layer (`[data-component=dialog-v2]`) is `pointer-events: none`; only the app's own dialog container opts back in. Plugin content inherits "no clicks", so the lightbox sets `pointer-events: auto` on its backdrop or every control inside it is dead.
+- Solid's JSX `onClick` is delegated at the document. The lightbox binds its controls with native listeners instead, so they do not depend on the event surviving whatever the dialog host does on the way up.
+
 **Jump to chat** opens the item's session with `ctx.tabs.open` and uses the app's `message-<id>` anchor. When the message is not mounted yet, the guarded helper scrolls the visible timeline to the top until the anchor appears, flashes its outline, and restores the old scroll position if it never does.
 
 ## Known limitation: `file://` in the renderer

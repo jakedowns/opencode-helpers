@@ -1,7 +1,7 @@
 /**
  * Launcher: the session's side panels as a responsive grid. It reads the host's
  * own `session.panel` menu, so every plugin (and the built-in panels) opens from
- * one place, in the order the host lists them.
+ * one place: the host's own panels first, then the tiles our packages publish.
  *
  * Three columns at a normal side width, two as the pane narrows, one on a phone.
  * The host's own launcher lists the same items; this page is for people who want
@@ -47,6 +47,23 @@ type LauncherOwner = {
 };
 const LauncherTiles = Registry.define<LauncherTile>("@jakedowns/opencode-launcher-panel.tiles");
 const LauncherOwner = Registry.define<LauncherOwner>("@jakedowns/opencode-launcher-panel.owner");
+
+/**
+ * One row of the grid, whichever side it came from. `builtin` is the host's own
+ * panels (Review, Browser, Terminal, Open file) plus any package that publishes
+ * no tile; `false` is a tile from one of our packages. The two groups list
+ * apart, built-ins first, until a user's drag order replaces this.
+ */
+type Entry = {
+  readonly id: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly icon?: IconName;
+  readonly order: number;
+  readonly opened: boolean;
+  readonly builtin: boolean;
+  run(): void;
+};
 
 /**
  * Optional runtime config, so pinning and auto-open can be tried without a
@@ -128,13 +145,39 @@ export default Plugin.define({
       // its `session.panel` row while this page owns the New tab view. The
       // host's own rows (Review, Browser, Terminal, Open file) and any package
       // that publishes no tile still come from `side.menu`.
-      const items = createMemo(() => {
+      const items = createMemo<Entry[]>(() => {
         const own = ctx.list(LauncherTiles);
         const titles = new Set(own.map((tile) => tile.title));
         const host = ctx.layout.side.menu().filter(
           (item) => item.title !== ctx.t("title") && !titles.has(item.title),
         );
-        return [...own, ...host].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+        const entries: Entry[] = [
+          ...host.map((item) => ({
+            id: item.id,
+            title: item.title,
+            description: item.description,
+            icon: item.icon,
+            order: item.order ?? 0,
+            opened: item.opened === true,
+            builtin: true,
+            run: () => item.run(),
+          })),
+          ...own.map((tile) => ({
+            id: tile.id,
+            title: tile.title,
+            description: tile.description,
+            icon: tile.icon,
+            order: tile.order,
+            opened: tile.opened,
+            builtin: false,
+            run: () => tile.run(),
+          })),
+        ];
+        // Hard-coded grouping for now: built-ins first in the host's order, then
+        // our tiles. This becomes a stored drag order later.
+        return entries.sort((a, b) =>
+          a.builtin === b.builtin ? a.order - b.order : a.builtin ? -1 : 1,
+        );
       });
 
       return (
@@ -157,7 +200,11 @@ export default Plugin.define({
                     <button
                       type="button"
                       class="launcher-tile"
-                      title={item.description ? item.title + " · " + item.description : item.title}
+                      data-kind={item.builtin ? "builtin" : "custom"}
+                      title={
+                        (item.builtin ? "Built-in · " : "") +
+                        (item.description ? item.title + " · " + item.description : item.title)
+                      }
                       aria-label={item.title}
                       onClick={() => item.run()}
                     >
@@ -222,6 +269,24 @@ export default Plugin.define({
               background: rgba(127,127,127,0.14);
               border-color: rgba(127,127,127,0.42);
               outline: none;
+            }
+            /* The host's own panels (and packages that publish no tile) read as
+               one group: a cool tint and a blue-grey border, so our own tiles
+               stay plain. Both keep working in light and dark themes. */
+            .launcher-tile[data-kind="builtin"] {
+              border-color: rgba(86, 145, 255, 0.3);
+              background: rgba(86, 145, 255, 0.06);
+            }
+            .launcher-tile[data-kind="builtin"]:hover,
+            .launcher-tile[data-kind="builtin"]:focus-visible {
+              border-color: rgba(86, 145, 255, 0.5);
+              background: rgba(86, 145, 255, 0.12);
+            }
+            .launcher-tile[data-kind="builtin"] .launcher-icon {
+              opacity: 0.72;
+            }
+            .launcher-tile[data-kind="builtin"] .launcher-desc {
+              color: rgba(120, 160, 230, 0.95);
             }
             .launcher-icon {
               display: flex;

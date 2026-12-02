@@ -255,6 +255,10 @@ const lightboxBackdrop = {
   position: "fixed",
   inset: "0",
   "z-index": "1000",
+  // The app's dialog layer is `pointer-events: none` and only its own panel opts
+  // back in, so plugin content inherits "no clicks": the lightbox must opt in
+  // itself or every button inside it is dead.
+  "pointer-events": "auto",
   background: "rgba(0,0,0,0.82)",
   display: "flex",
   "align-items": "center",
