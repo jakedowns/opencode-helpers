@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../../README.md) monorepo.
+
 # Review inbox — Rune variant
 
 The Luau side of `packages/review-panel`: sessions with unread activity, newest first, in a

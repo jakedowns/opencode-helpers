@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../../README.md) monorepo.
+
 # Themes — Rune variant
 
 A gallery of themes **contributed** to [Rune](https://github.com/anomalyco/opencode-rune) by this

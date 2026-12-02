@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../../README.md) monorepo.
+
 # Macros — Rune variant
 
 The Luau side of `packages/opencode-mymacros`: a Rune plugin (id `jakedowns-macros`) that puts

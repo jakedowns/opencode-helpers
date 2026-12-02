@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../README.md) monorepo.
+
 # Review panel for OpenCode Desktop
 
 A session-scoped **Review** panel beside the conversation: a compact inbox of the sessions with unread activity, newest first. Opening a session marks it read; a row can be kept unread or marked read from its hover actions.

@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../README.md) monorepo.
+
 # Progress Tool — live task trees for OpenCode (TUI + desktop/web)
 
 [![plugin version](https://img.shields.io/npm/v/@jakedowns/progress-tool-opencode-plugin?style=flat-square&logo=npm&label=plugin)](https://www.npmjs.com/package/@jakedowns/progress-tool-opencode-plugin)

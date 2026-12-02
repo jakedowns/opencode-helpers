@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../README.md) monorepo.
+
 # agentbook's panel, in OpenCode Desktop
 
 A panel beside a session: its agentbook thread, its name, and the session as a

@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../README.md) monorepo.
+
 # opencode-search
 
 Find a past session by what was said in it, from the OpenCode TUI.

@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../../README.md) monorepo.
+
 # rune-test — the Rune variant
 
 The Luau side of this package: a plugin for **Rune** (the Rust desktop app), not the Electron one.

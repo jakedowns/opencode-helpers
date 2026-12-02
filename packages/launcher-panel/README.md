@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../README.md) monorepo.
+
 # Launcher panel for OpenCode Desktop
 
 A session-scoped **Launcher** beside the conversation: every side panel the host

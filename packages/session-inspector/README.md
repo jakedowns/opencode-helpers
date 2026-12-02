@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../README.md) monorepo.
+
 # opencode-session-inspector
 
 What can this session actually do — read `~/.ssh/id_rsa`, run `rm -rf`, push a

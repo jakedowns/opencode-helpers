@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../README.md) monorepo.
+
 # @jakedowns/opencode-nudge
 
 Shared host adapter for the nudge engine.

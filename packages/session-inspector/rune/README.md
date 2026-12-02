@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../../README.md) monorepo.
+
 # Capabilities — Rune variant
 
 The Luau side of `packages/session-inspector`: a Rune plugin (id `jakedowns-capabilities`) that

@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../README.md) monorepo.
+
 # opencode-mymacros
 
 Your own `/slash` and palette commands, defined once and reused everywhere.

@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../../README.md) monorepo.
+
 # Message search — Rune variant
 
 The Luau side of `packages/opencode-search`: find a past session by what was said in it, and

@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../README.md) monorepo.
+
 # @jakedowns/opencode-rune-test
 
 A test bench for OpenCode in **both** desktops, from one package:

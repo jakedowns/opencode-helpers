@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../../README.md) monorepo.
+
 # Nudges — Rune variant
 
 The Luau side of `packages/nudge-opencode`: the shared nudge gate's telemetry for the session

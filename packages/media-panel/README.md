@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../README.md) monorepo.
+
 # Media panel for OpenCode Desktop
 
 A **Media** panel beside the conversation, like the iOS app's thread media tab: images and videos, files, and links, newest first.

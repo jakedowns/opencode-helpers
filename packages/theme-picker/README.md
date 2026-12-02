@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../README.md) monorepo.
+
 # @jakedowns/opencode-theme-picker
 
 A local OpenCode plugin that cycles, previews, edits and saves color themes. The

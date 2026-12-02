@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../README.md) monorepo.
+
 # linux-piper-helper
 
 A durable home for local text-to-speech. Nothing here is required by the OMI

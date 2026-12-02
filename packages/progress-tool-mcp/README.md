@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../README.md) monorepo.
+
 # @jakedowns/progress-tool-mcp
 
 MCP server and out-of-band relay for agent progress reporting. Fire-and-forget

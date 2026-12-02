@@ -1,3 +1,5 @@
+> Part of the [opencode-helpers](../../../README.md) monorepo.
+
 # assistant-voice-opencode-plugin
 
 [![npm version](https://img.shields.io/npm/v/@jakedowns/assistant-voice-opencode-plugin.svg)](https://www.npmjs.com/package/@jakedowns/assistant-voice-opencode-plugin)
