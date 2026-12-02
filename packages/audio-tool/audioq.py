@@ -66,6 +66,10 @@ MAX_PLAYED = 100
 LOG_MAX_BYTES = 1024 * 1024
 PART_MAX_AGE = 6 * 60 * 60
 ORPHAN_JSON_AGE = 60
+# Cross-process backstop: several plugin instances can see one permission event.
+# Old plugin builds do not pass --dedupe, so the queue itself refuses a repeat
+# of the attention phrase for a few minutes.
+ATTENTION_DEDUPE_SECONDS = 180
 
 
 # ---------------------------------------------------------------------------
@@ -383,7 +387,7 @@ def _entry_for(base, wav, data, folder):
     }
 
 
-def _scan_sidecars(folder, norm, window=None):
+def _scan_sidecars(folder, norm, window=None, session_id=None):
     try:
         names = sorted(e.name for e in os.scandir(folder)
                        if e.is_file(follow_symlinks=False) and e.name.endswith(".json"))
@@ -401,6 +405,10 @@ def _scan_sidecars(folder, norm, window=None):
             continue
         candidate_norm = data.get("norm") or normalise_text(str(data.get("text", "")))
         if candidate_norm != norm:
+            continue
+        # Two sessions can share a title ("Untitled"), and their alerts are
+        # separate: only the same session suppresses itself.
+        if session_id and data.get("sessionID") and data.get("sessionID") != session_id:
             continue
         if window is not None:
             try:
@@ -422,12 +430,13 @@ def _scan_sidecars(folder, norm, window=None):
     return candidates[0]
 
 
-def find_duplicate(queue_dir, norm, window):
+def find_duplicate(queue_dir, norm, window, session_id=None):
     """Return the most relevant already-queued/played entry, or None."""
     for folder in (os.path.join(queue_dir, "playing"),
                    queue_dir,
                    os.path.join(queue_dir, "played")):
-        found = _scan_sidecars(folder, norm, window=window if folder.endswith("played") else None)
+        found = _scan_sidecars(folder, norm, window=window if folder.endswith("played") else None,
+                               session_id=session_id)
         if found:
             return found
     return None
@@ -466,6 +475,8 @@ def enqueue(text, queue_dir=None, dedupe=0.0, sock_path=None, timeout=30.0,
     queue_dir = ensure_queue(resolve_queue_dir(queue_dir))
     sock_path = resolve_socket(sock_path) if sock_path is not None else resolve_socket()
     norm = normalise_text(text)
+    if not dedupe and "needs your attention" in norm:
+        dedupe = ATTENTION_DEDUPE_SECONDS
 
     if dedupe and dedupe > 0:
         found = find_duplicate(queue_dir, norm, float(dedupe))
@@ -1207,8 +1218,10 @@ def enqueue_file(path, queue_dir=None, text="", dedupe=0.0, gen=0.0, session=Non
         seconds = w.getnframes() / w.getframerate()
     queue_dir = ensure_queue(resolve_queue_dir(queue_dir))
     norm = normalise_text(text)
+    if not dedupe and "needs your attention" in norm:
+        dedupe = ATTENTION_DEDUPE_SECONDS
     if dedupe and dedupe > 0 and norm:
-        found = find_duplicate(queue_dir, norm, float(dedupe))
+        found = find_duplicate(queue_dir, norm, float(dedupe), session_id=session_id)
         if found:
             return _deduped_result(found)
 

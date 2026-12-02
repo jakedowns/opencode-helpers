@@ -15,7 +15,7 @@ import { createSignal } from "solid-js"
 import { Plugin } from "@opencode/plugin/tui"
 import { readState, resolveMutes, setMute, setSidebar } from "../state.ts"
 import { Voice } from "../rpc.ts"
-import { VOICE_PALETTE, VOICE_SLASH, parseVoiceInput, voiceSlashName } from "../commands.ts"
+import { VOICE_ALIASES, VOICE_PALETTE, VOICE_SLASH, parseVoiceInput, voiceSlashName } from "../commands.ts"
 
 type Scope = "session" | "project" | "global"
 type IndexEntry = { path: string; seconds?: number; at: number; session?: string; child?: boolean }
@@ -105,6 +105,46 @@ export default Plugin.define({
       if (verb === "purge") {
         const days = args[1] !== undefined ? Number(args[1]) : undefined
         void purge(typeof days === "number" && Number.isFinite(days) ? days : undefined)
+        return
+      }
+      if (verb === "pause" || verb === "resume") {
+        const target: Scope = scope === "all" ? "global" : scope
+        if (target !== "session" && target !== "project" && target !== "global") {
+          return ctx.ui.toast.show({ message: "voice: scope must be session, project, or global", variant: "warning" })
+        }
+        const sessionID = currentSession()
+        if (!sessionID) return ctx.ui.toast.show({ message: "voice: open a session first", variant: "warning" })
+        const paused = verb === "pause"
+        void ctx.client
+          .rpc(Voice)
+          .setMute({ directory: location, sessionID, scope: target, value: paused })
+          .then(() => (paused ? ctx.client.rpc(Voice).clearQueue({ directory: location }) : Promise.resolve(undefined)))
+          .then(() => ctx.client.rpc(Voice).playback({ directory: location, action: paused ? "pause" : "resume" }))
+          .then(() =>
+            ctx.ui.toast.show({
+              message: paused ? `voice: paused (${target})` : `voice: resumed (${target})`,
+              variant: "info",
+            }),
+          )
+          .catch((error) =>
+            ctx.ui.toast.show({ message: `voice: ${verb} failed: ${String(error).slice(0, 200)}`, variant: "warning" }),
+          )
+        return
+      }
+      if (verb === "phone" || verb === "push" || verb === "here") {
+        const value = verb === "phone" ? "sms" : verb === "push" ? "push" : "host"
+        void ctx.client
+          .rpc(Voice)
+          .setRecapDelivery({ directory: location, value })
+          .then(() =>
+            ctx.ui.toast.show({
+              message: `voice: recaps ${verb === "here" ? "here only" : verb === "phone" ? "to your phone" : "as a push"}`,
+              variant: "info",
+            }),
+          )
+          .catch((error) =>
+            ctx.ui.toast.show({ message: `voice: ${verb} failed: ${String(error).slice(0, 200)}`, variant: "warning" }),
+          )
         return
       }
       if (verb === "mute" || verb === "unmute") {
@@ -248,7 +288,8 @@ export default Plugin.define({
       ctx.keymap.layer(() => ({
         mode: "global",
         priority: 10,
-        commands: VOICE_PALETTE.filter((entry) => entry.clients.includes("tui")).map((spec) => ({
+        commands: [
+          ...VOICE_PALETTE.filter((entry) => entry.clients.includes("tui")).map((spec) => ({
           id: `assistant-voice.${spec.id}`,
           title: spec.title,
           group: "Voice",
@@ -262,7 +303,16 @@ export default Plugin.define({
                 }
               : { name: voiceSlashName(spec) },
           run: (value?: string) => runVoiceCommand(value?.trim() ? value : spec.input),
-        })),
+          })),
+          // Slash-only aliases: no palette row, same dispatcher as /voice.
+          ...VOICE_ALIASES.map((alias) => ({
+          id: `assistant-voice.${alias.id}`,
+          title: alias.title,
+          group: "Voice",
+          slash: { name: alias.slash },
+            run: () => runVoiceCommand(alias.input),
+          })),
+        ],
       }))
     } catch {
       /* a TUI without keymap support still gets the buttons */

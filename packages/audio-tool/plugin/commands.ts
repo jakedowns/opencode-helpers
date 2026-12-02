@@ -20,7 +20,7 @@ export interface VoicePaletteCommand {
 export const VOICE_SLASH = {
   name: "voice",
   aliases: ["audio"],
-  usage: "/voice [open|status|mute|unmute|toggle|repeat|summary|purge|sidebar] [session|project|global|days]",
+  usage: "/voice [open|status|pause|resume|phone|push|here|mute|unmute|toggle|repeat|summary|purge|sidebar] [session|project|global|all|days]",
 } as const
 
 export const VOICE_PALETTE: VoicePaletteCommand[] = [
@@ -101,6 +101,18 @@ export const VOICE_PALETTE: VoicePaletteCommand[] = [
     input: "purge 0",
     clients: ["gui", "tui"],
   },
+]
+
+/**
+ * Slash-only aliases for the verbs used most: one word, nothing to remember.
+ * They run the same dispatcher as `/voice`, so they stay in step with it.
+ */
+export const VOICE_ALIASES: { id: string; slash: string; title: string; input: string }[] = [
+  { id: "pause", slash: "voice-pause", title: "Voice: pause recaps (this session)", input: "pause" },
+  { id: "resume", slash: "voice-resume", title: "Voice: resume recaps (this session)", input: "resume" },
+  { id: "phone", slash: "voice-phone", title: "Voice: send recaps to the phone (SMS)", input: "phone" },
+  { id: "push", slash: "voice-push", title: "Voice: recaps as a push notification", input: "push" },
+  { id: "here", slash: "voice-here", title: "Voice: recaps here only (no network)", input: "here" },
 ]
 
 /** Slash name per palette entry: `/voice` for open, `/voice-<id>` otherwise. */

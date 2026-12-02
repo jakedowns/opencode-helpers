@@ -13,7 +13,30 @@ import { Plugin } from "@opencode/plugin/tui";
 // state.ts
 import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-var EMPTY = { global: false, projects: {}, sessions: {}, sidebar: true };
+var EMPTY = {
+  global: false,
+  projects: {},
+  sessions: {},
+  sidebar: true,
+  recapDelivery: "push"
+};
+function normaliseRecapDelivery(raw) {
+  return raw === "sms" || raw === "host" ? raw : "push";
+}
+function normalisePlayback(raw) {
+  const value = raw ?? {};
+  const rate = Number(value.rate);
+  return {
+    at: Number(value.at) || 0,
+    seconds: Number(value.seconds) || 0,
+    position: Number(value.position) || 0,
+    paused: value.paused === true,
+    rate: Number.isFinite(rate) && rate > 0 ? rate : 1,
+    source: value.source === "host" ? "host" : "local",
+    ...typeof value.file === "string" && value.file ? { file: value.file } : {},
+    ...typeof value.session === "string" && value.session ? { session: value.session } : {}
+  };
+}
 function statePath(root) {
   return path.join(root, ".voice-state.json");
 }
@@ -25,6 +48,7 @@ function readState(root) {
       projects: parsed?.projects && typeof parsed.projects === "object" ? parsed.projects : {},
       sessions: parsed?.sessions && typeof parsed.sessions === "object" ? parsed.sessions : {},
       sidebar: parsed?.sidebar !== false,
+      recapDelivery: normaliseRecapDelivery(parsed?.recapDelivery),
       lastAction: parsed?.lastAction && typeof parsed.lastAction.at === "number" ? {
         at: parsed.lastAction.at,
         kind: String(parsed.lastAction.kind ?? ""),
@@ -32,13 +56,18 @@ function readState(root) {
         ...typeof parsed.lastAction.detail === "string" && parsed.lastAction.detail ? { detail: parsed.lastAction.detail } : {}
       } : void 0,
       generating: parsed?.generating && typeof parsed.generating.at === "number" ? { at: parsed.generating.at, count: Number(parsed.generating.count) || 0 } : void 0,
-      lastSpeaker: parsed?.lastSpeaker && typeof parsed.lastSpeaker.at === "number" && parsed.lastSpeaker.session ? { at: parsed.lastSpeaker.at, session: String(parsed.lastSpeaker.session) } : void 0,
+      lastSpeaker: parsed?.lastSpeaker && typeof parsed.lastSpeaker.at === "number" && parsed.lastSpeaker.session ? {
+        at: parsed.lastSpeaker.at,
+        session: String(parsed.lastSpeaker.session),
+        ...typeof parsed.lastSpeaker.sessionID === "string" && parsed.lastSpeaker.sessionID ? { sessionID: parsed.lastSpeaker.sessionID } : {}
+      } : void 0,
       queue: parsed?.queue && typeof parsed.queue.at === "number" ? {
         at: parsed.queue.at,
         queued: Number(parsed.queue.queued) || 0,
         playing: Number(parsed.queue.playing) || 0,
         failed: Number(parsed.queue.failed) || 0,
-        ...typeof parsed.queue.playingSession === "string" && parsed.queue.playingSession ? { playingSession: parsed.queue.playingSession } : {}
+        ...typeof parsed.queue.playingSession === "string" && parsed.queue.playingSession ? { playingSession: parsed.queue.playingSession } : {},
+        ...typeof parsed.queue.playingSessionID === "string" && parsed.queue.playingSessionID ? { playingSessionID: parsed.queue.playingSessionID } : {}
       } : void 0,
       audio: parsed?.audio && typeof parsed.audio.at === "number" ? {
         at: parsed.audio.at,
@@ -72,6 +101,9 @@ function readState(root) {
       hostHeartbeat: parsed?.hostHeartbeat && typeof parsed.hostHeartbeat.at === "number" && typeof parsed.hostHeartbeat.machine === "string" ? { machine: String(parsed.hostHeartbeat.machine), at: Number(parsed.hostHeartbeat.at) } : void 0,
       hosts: parsed?.hosts && typeof parsed.hosts === "object" && !Array.isArray(parsed.hosts) ? Object.fromEntries(
         Object.entries(parsed.hosts).filter(([, at]) => typeof at === "number" && Number.isFinite(at)).map(([machine, at]) => [machine, Number(at)])
+      ) : void 0,
+      playbacks: parsed?.playbacks && typeof parsed.playbacks === "object" && !Array.isArray(parsed.playbacks) ? Object.fromEntries(
+        Object.entries(parsed.playbacks).filter(([, value]) => value && typeof value.at === "number").map(([machine, value]) => [machine, normalisePlayback(value)])
       ) : void 0
     };
   } catch {
@@ -143,6 +175,7 @@ var entry = {
     seconds: { type: "number" },
     at: { type: "number" },
     session: { type: "string" },
+    sessionID: { type: "string" },
     child: { type: "boolean" }
   },
   required: ["path", "at"],
@@ -164,6 +197,7 @@ var state = {
     entries: { type: "array", items: entry },
     mutes,
     sidebar: { type: "boolean" },
+    recapDelivery: { type: "string", enum: ["push", "sms", "host"] },
     mode: { type: "string", enum: ["host", "client", "remote"] },
     modeSource: { type: "string", enum: ["option", "override", "auto"] },
     modeOverride: {
@@ -176,6 +210,8 @@ var state = {
       additionalProperties: false
     },
     canHost: { type: "boolean" },
+    version: { type: "string" },
+    playbackRate: { type: "number" },
     hostHeartbeat: {
       type: "object",
       properties: {
@@ -194,6 +230,21 @@ var state = {
       required: ["machine", "at"],
       additionalProperties: false
     },
+    playback: {
+      type: "object",
+      properties: {
+        at: { type: "number" },
+        file: { type: "string" },
+        session: { type: "string" },
+        seconds: { type: "number" },
+        position: { type: "number" },
+        paused: { type: "boolean" },
+        rate: { type: "number" },
+        source: { type: "string", enum: ["local", "host"] }
+      },
+      required: ["at", "seconds", "position", "paused", "rate", "source"],
+      additionalProperties: false
+    },
     source: { type: "string", enum: ["local", "host"] },
     statsAgeMs: { type: "number" },
     generating: { type: "number" },
@@ -203,7 +254,8 @@ var state = {
         queued: { type: "number" },
         playing: { type: "number" },
         failed: { type: "number" },
-        playingSession: { type: "string" }
+        playingSession: { type: "string" },
+        playingSessionID: { type: "string" }
       },
       required: ["queued", "playing", "failed"],
       additionalProperties: false
@@ -281,6 +333,7 @@ var state = {
       properties: {
         at: { type: "number" },
         session: { type: "string" },
+        sessionID: { type: "string" },
         child: { type: "boolean" }
       },
       required: ["at", "session"],
@@ -307,7 +360,20 @@ var state = {
       additionalProperties: false
     }
   },
-  required: ["entries", "mutes", "sidebar", "mode", "source", "statsAgeMs", "generating"],
+  required: [
+    "entries",
+    "mutes",
+    "sidebar",
+    "mode",
+    "modeSource",
+    "modeOverride",
+    "canHost",
+    "version",
+    "playbackRate",
+    "source",
+    "statsAgeMs",
+    "generating"
+  ],
   additionalProperties: false
 };
 var location = {
@@ -347,6 +413,52 @@ var Voice = rpc_exports.define({
           enabled: { type: "boolean" }
         },
         required: ["enabled"],
+        additionalProperties: false
+      },
+      output: state
+    },
+    setMode: {
+      input: {
+        type: "object",
+        properties: {
+          ...location,
+          mode: { type: "string", enum: ["auto", "host", "client"] },
+          // Another machine's hostname: set its mode instead of this one's.
+          machine: { type: "string" }
+        },
+        required: ["directory", "mode"],
+        additionalProperties: false
+      },
+      output: state
+    },
+    clearLog: {
+      input: {
+        type: "object",
+        properties: location,
+        required: ["directory"],
+        additionalProperties: false
+      },
+      output: state
+    },
+    clearQueue: {
+      input: {
+        type: "object",
+        properties: location,
+        required: ["directory"],
+        additionalProperties: false
+      },
+      output: state
+    },
+    playback: {
+      input: {
+        type: "object",
+        properties: {
+          ...location,
+          action: { type: "string", enum: ["pause", "resume", "seek", "rate", "next"] },
+          position: { type: "number" },
+          rate: { type: "number" }
+        },
+        required: ["directory", "action"],
         additionalProperties: false
       },
       output: state
@@ -393,6 +505,54 @@ var Voice = rpc_exports.define({
       },
       output: state
     },
+    localPath: {
+      input: {
+        type: "object",
+        properties: {
+          ...location,
+          path: { type: "string" }
+        },
+        required: ["directory", "path"],
+        additionalProperties: false
+      },
+      output: {
+        type: "object",
+        properties: {
+          path: { type: "string" }
+        },
+        required: ["path"],
+        additionalProperties: false
+      }
+    },
+    share: {
+      input: {
+        type: "object",
+        properties: {
+          ...location,
+          path: { type: "string" },
+          ttl: { type: "number" },
+          loopback: { type: "boolean" }
+        },
+        required: ["directory", "path"],
+        additionalProperties: false
+      },
+      output: {
+        type: "object",
+        properties: {
+          url: { type: "string" },
+          expiresAt: { type: "number" },
+          baseUrl: { type: "string" },
+          localUrl: { type: "string" },
+          path: { type: "string" },
+          name: { type: "string" },
+          tunnel: { type: "string" },
+          loopback: { type: "boolean" },
+          serverExpiresAt: { type: "number" }
+        },
+        required: ["url", "expiresAt", "baseUrl", "localUrl", "path", "name", "tunnel"],
+        additionalProperties: false
+      }
+    },
     remove: {
       input: {
         type: "object",
@@ -425,6 +585,18 @@ var Voice = rpc_exports.define({
         additionalProperties: false
       },
       output: state
+    },
+    setRecapDelivery: {
+      input: {
+        type: "object",
+        properties: {
+          ...location,
+          value: { type: "string", enum: ["push", "sms", "host"] }
+        },
+        required: ["directory", "value"],
+        additionalProperties: false
+      },
+      output: state
     }
   }
 });
@@ -433,7 +605,7 @@ var Voice = rpc_exports.define({
 var VOICE_SLASH = {
   name: "voice",
   aliases: ["audio"],
-  usage: "/voice [open|status|mute|unmute|toggle|repeat|summary|purge|sidebar] [session|project|global|days]"
+  usage: "/voice [open|status|pause|resume|phone|push|here|mute|unmute|toggle|repeat|summary|purge|sidebar] [session|project|global|all|days]"
 };
 var VOICE_PALETTE = [
   {
@@ -442,6 +614,13 @@ var VOICE_PALETTE = [
     keywords: "audio speech tts panel show",
     input: "open",
     clients: ["gui", "tui"]
+  },
+  {
+    id: "jump",
+    title: "Voice: jump to the speaking session",
+    keywords: "focus open tab speaker current latest session",
+    input: "jump",
+    clients: ["gui"]
   },
   {
     id: "status",
@@ -506,6 +685,13 @@ var VOICE_PALETTE = [
     input: "purge 0",
     clients: ["gui", "tui"]
   }
+];
+var VOICE_ALIASES = [
+  { id: "pause", slash: "voice-pause", title: "Voice: pause recaps (this session)", input: "pause" },
+  { id: "resume", slash: "voice-resume", title: "Voice: resume recaps (this session)", input: "resume" },
+  { id: "phone", slash: "voice-phone", title: "Voice: send recaps to the phone (SMS)", input: "phone" },
+  { id: "push", slash: "voice-push", title: "Voice: recaps as a push notification", input: "push" },
+  { id: "here", slash: "voice-here", title: "Voice: recaps here only (no network)", input: "here" }
 ];
 function voiceSlashName(spec) {
   return spec.id === "open" ? VOICE_SLASH.name : `${VOICE_SLASH.name}-${spec.id}`;
@@ -584,6 +770,36 @@ var tui_default = Plugin.define({
       if (verb === "purge") {
         const days = args[1] !== void 0 ? Number(args[1]) : void 0;
         void purge(typeof days === "number" && Number.isFinite(days) ? days : void 0);
+        return;
+      }
+      if (verb === "pause" || verb === "resume") {
+        const target = scope === "all" ? "global" : scope;
+        if (target !== "session" && target !== "project" && target !== "global") {
+          return ctx.ui.toast.show({ message: "voice: scope must be session, project, or global", variant: "warning" });
+        }
+        const sessionID = currentSession();
+        if (!sessionID) return ctx.ui.toast.show({ message: "voice: open a session first", variant: "warning" });
+        const paused = verb === "pause";
+        void ctx.client.rpc(Voice).setMute({ directory: location2, sessionID, scope: target, value: paused }).then(() => paused ? ctx.client.rpc(Voice).clearQueue({ directory: location2 }) : Promise.resolve(void 0)).then(() => ctx.client.rpc(Voice).playback({ directory: location2, action: paused ? "pause" : "resume" })).then(
+          () => ctx.ui.toast.show({
+            message: paused ? `voice: paused (${target})` : `voice: resumed (${target})`,
+            variant: "info"
+          })
+        ).catch(
+          (error) => ctx.ui.toast.show({ message: `voice: ${verb} failed: ${String(error).slice(0, 200)}`, variant: "warning" })
+        );
+        return;
+      }
+      if (verb === "phone" || verb === "push" || verb === "here") {
+        const value = verb === "phone" ? "sms" : verb === "push" ? "push" : "host";
+        void ctx.client.rpc(Voice).setRecapDelivery({ directory: location2, value }).then(
+          () => ctx.ui.toast.show({
+            message: `voice: recaps ${verb === "here" ? "here only" : verb === "phone" ? "to your phone" : "as a push"}`,
+            variant: "info"
+          })
+        ).catch(
+          (error) => ctx.ui.toast.show({ message: `voice: ${verb} failed: ${String(error).slice(0, 200)}`, variant: "warning" })
+        );
         return;
       }
       if (verb === "mute" || verb === "unmute") {
@@ -688,18 +904,28 @@ var tui_default = Plugin.define({
       ctx.keymap.layer(() => ({
         mode: "global",
         priority: 10,
-        commands: VOICE_PALETTE.filter((entry2) => entry2.clients.includes("tui")).map((spec) => ({
-          id: `assistant-voice.${spec.id}`,
-          title: spec.title,
-          group: "Voice",
-          palette: true,
-          slash: spec.id === "open" ? {
-            name: VOICE_SLASH.name,
-            aliases: [...VOICE_SLASH.aliases],
-            arguments: true
-          } : { name: voiceSlashName(spec) },
-          run: (value) => runVoiceCommand(value?.trim() ? value : spec.input)
-        }))
+        commands: [
+          ...VOICE_PALETTE.filter((entry2) => entry2.clients.includes("tui")).map((spec) => ({
+            id: `assistant-voice.${spec.id}`,
+            title: spec.title,
+            group: "Voice",
+            palette: true,
+            slash: spec.id === "open" ? {
+              name: VOICE_SLASH.name,
+              aliases: [...VOICE_SLASH.aliases],
+              arguments: true
+            } : { name: voiceSlashName(spec) },
+            run: (value) => runVoiceCommand(value?.trim() ? value : spec.input)
+          })),
+          // Slash-only aliases: no palette row, same dispatcher as /voice.
+          ...VOICE_ALIASES.map((alias) => ({
+            id: `assistant-voice.${alias.id}`,
+            title: alias.title,
+            group: "Voice",
+            slash: { name: alias.slash },
+            run: () => runVoiceCommand(alias.input)
+          }))
+        ]
       }));
     } catch {
     }

@@ -5,11 +5,31 @@
  * launcher entry on the New tab page. All state comes from the server part
  * through RPC because a window has no filesystem.
  */
-import { Command, MenuItem, Panel, Plugin, usePlugin } from "@opencode/plugin/gui"
-import type { PanelTab } from "@opencode/plugin/gui"
+import { Command, MenuItem, Panel, Plugin, Registry, usePlugin } from "@opencode/plugin/gui"
+import type { IconName, PanelTab } from "@opencode/plugin/gui"
 import { For, Show, createSignal, onCleanup, onMount } from "solid-js"
 import { Voice } from "../rpc.ts"
-import { VOICE_PALETTE, VOICE_SLASH, parseVoiceInput, voiceSlashName } from "../commands.ts"
+import { VOICE_ALIASES, VOICE_PALETTE, VOICE_SLASH, parseVoiceInput, voiceSlashName } from "../commands.ts"
+
+/**
+ * The Launcher panel's handoff: it reads these tiles and, while its owner row
+ * says it owns the New tab view, this package withdraws its own row below. The
+ * ids are fixed so neither package imports the other; without the Launcher the
+ * row registers as usual.
+ */
+type LauncherTile = {
+  readonly id: string
+  readonly title: string
+  readonly description?: string
+  readonly icon: IconName
+  readonly order: number
+  readonly opened: boolean
+  run(): void
+}
+const LauncherTiles = Registry.define<LauncherTile>("@jakedowns/opencode-launcher-panel.tiles")
+const LauncherOwner = Registry.define<{ readonly ownsNewTab: boolean }>(
+  "@jakedowns/opencode-launcher-panel.owner",
+)
 
 type Entry = { path: string; seconds?: number; at: number; session?: string; sessionID?: string; child?: boolean }
 type ShareResult = {
@@ -1256,6 +1276,49 @@ export default Plugin.define({
           .catch((error) => fail("purge", error))
         return
       }
+      // Pause is a hard stop: no future recaps, nothing queued, and the clip
+      // playing now stops. Resume turns recaps back on. 'all' means this
+      // machine, not every scope.
+      if (verb === "pause" || verb === "resume") {
+        const target = scope === "all" ? "global" : scope
+        if (target !== "session" && target !== "project" && target !== "global") return
+        const paused = verb === "pause"
+        void ctx.client
+          .rpc(Voice)
+          .setMute({ directory: session.directory, sessionID: session.id, scope: target, value: paused })
+          .then(() =>
+            paused
+              ? ctx.client.rpc(Voice).clearQueue({ directory: session.directory })
+              : Promise.resolve(undefined),
+          )
+          .then(() =>
+            ctx.client.rpc(Voice).playback({ directory: session.directory, action: paused ? "pause" : "resume" }),
+          )
+          .then(() =>
+            ctx.toast.show({
+              title: paused ? "Voice: paused" : "Voice: resumed",
+              description: paused ? `${target} recaps off, queue cleared` : `${target} recaps on`,
+              duration: 3000,
+            }),
+          )
+          .catch((error) => fail(paused ? "pause" : "resume", error))
+        return
+      }
+      if (verb === "phone" || verb === "push" || verb === "here") {
+        const value = verb === "phone" ? "sms" : verb === "push" ? "push" : "host"
+        void ctx.client
+          .rpc(Voice)
+          .setRecapDelivery({ directory: session.directory, value })
+          .then(() =>
+            ctx.toast.show({
+              title: "Voice: recap destination",
+              description: verb === "phone" ? "text message" : verb === "push" ? "push notification" : "this machine only",
+              duration: 3000,
+            }),
+          )
+          .catch((error) => fail("set recap destination", error))
+        return
+      }
       if (verb === "mute" || verb === "unmute" || verb === "toggle") {
         if (scope !== "session" && scope !== "project" && scope !== "global") return
         if (verb === "toggle") {
@@ -1303,17 +1366,49 @@ export default Plugin.define({
       )
     }
 
+    for (const alias of VOICE_ALIASES) {
+      ctx.add(
+        Command,
+        (): Command => ({
+          id: alias.id,
+          title: alias.title,
+          group: "Voice",
+          hidden: true,
+          slash: { name: alias.slash },
+          run: () => runCommand(alias.input),
+        }),
+      )
+    }
+
+    const panelOpened = () => {
+      const session = ctx.sessions.current()
+      return !!session && ctx.layout.state(`${ctx.id}:main`, session) !== "closed"
+    }
+
+    ctx.add(LauncherTiles, (): LauncherTile => ({
+      id: "main",
+      title: "Audio",
+      description: "recent replies and mute",
+      icon: ctx.icons.speaker,
+      order: 120,
+      opened: panelOpened(),
+      run: openTool,
+    }))
+
     ctx.add(
       MenuItem,
-      (): MenuItem => ({
-        menu: "session.panel",
-        id: "main",
-        title: "Audio",
-        description: "recent replies and mute",
-        icon: ctx.icons.speaker,
-        order: 120,
-        run: openTool,
-      }),
+      (): MenuItem | undefined => {
+        if (ctx.list(LauncherOwner).some((owner) => owner.ownsNewTab)) return undefined
+        return {
+          menu: "session.panel",
+          id: "main",
+          title: "Audio",
+          description: "recent replies and mute",
+          icon: ctx.icons.speaker,
+          order: 120,
+          run: openTool,
+        }
+      },
     )
 
     ctx.add(Panel, {

@@ -195,6 +195,9 @@ default, even in host/home mode. The queue still plays a WAV.
 | `emptyNotice` | `{session} here: my last message was untranscribable, check the app` | spoken when sanitising removes everything |
 | `autoUnmute` | `false` | on host start, unmute the default sink (and lift it off zero) when it would play silently |
 | `debugLoopback` | `false` | start the panel's **Debug: loopback links** toggle on; copied links use `http://127.0.0.1:<port>` instead of the tunnel hostname, so they can be tested on the host |
+| `announcePermissions` | `true` | when an agent asks for permission, speak `<session title> needs your attention` (front of queue; respects mutes and host sink mute) |
+| `duplicateCooldownSeconds` | `20` | suppress the same spoken text queued again by the same session within this many seconds; explicit replay/tool calls bypass it |
+| `attentionCooldownSeconds` | `180` | suppress repeated "needs your attention" alerts from the same session within this many seconds; `0` disables that throttle |
 
 ## What works
 

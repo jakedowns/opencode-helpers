@@ -66,6 +66,9 @@ type Options = {
   mode?: Mode
   autoUnmute?: boolean
   debugLoopback?: boolean
+  announcePermissions?: boolean
+  duplicateCooldownSeconds?: number
+  attentionCooldownSeconds?: number
   speakSubagents?: boolean
   sharedRoot?: string
   cacheDir?: string
@@ -108,6 +111,11 @@ let modeOrigin: "option" | "override" | "auto" = "auto"
 let queueDirPath = DEFAULT_QUEUE
 let socketPath = DEFAULT_SOCK
 let audioRootDir = DEFAULT_AUDIO_ROOT
+let duplicateCooldownSeconds = 20
+let attentionCooldownSeconds = 180
+const speakThrottle = new Map<string, number>()
+const speakInFlight = new Set<string>()
+const attentionThrottle = new Map<string, number>()
 
 function isExecutable(file: string): boolean {
   try {
@@ -384,6 +392,8 @@ type SpeakResult = {
   gen?: number
   via?: string
   id?: string
+  /** The same session queued the same text during the cooldown. */
+  throttled?: boolean
 }
 
 type ReplyConfig = {
@@ -1060,6 +1070,52 @@ function refreshGenerating(root: string): void {
   setGenerating(root, activeSpeak + processingCount(root))
 }
 
+function throttleKey(sessionID: string, text: string): string {
+  return `${sessionID} ${text.trim().toLowerCase().replace(/\s+/g, " ").slice(0, 512)}`
+}
+
+function throttleHit(map: Map<string, number>, key: string, seconds: number): boolean {
+  if (!key || seconds <= 0) return false
+  const at = map.get(key)
+  return typeof at === "number" && Date.now() - at < seconds * 1000
+}
+
+/**
+ * The same session can ask for attention in several processes at once — the
+ * desktop window, another app's server, an agent's ACP server — and each has its
+ * own in-memory throttle, so a burst of permission requests reads as the same
+ * sentence over and over. A stamp file under the shared root is one clock they
+ * all see. Creating it with `wx` makes the claim atomic: exactly one of the
+ * racing processes wins and speaks.
+ */
+function attentionStamped(root: string, sessionID: string, seconds: number): boolean {
+  if (!sessionID || seconds <= 0) return false
+  const file = path.join(root, ".dev", `.attention-${sessionID.replace(/[^A-Za-z0-9_-]/g, "_")}`)
+  try {
+    mkdirSync(path.dirname(file), { recursive: true })
+  } catch {
+    // The open below reports it if the directory still is not there.
+  }
+  try {
+    const fd = openSync(file, "wx")
+    try {
+      writeFileSync(fd, String(Date.now()))
+    } finally {
+      closeSync(fd)
+    }
+    return false
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false
+  }
+  try {
+    if (Date.now() - statSync(file).mtimeMs < seconds * 1000) return true
+    writeFileSync(file, String(Date.now()))
+  } catch {
+    // A stamp that cannot be read is no reason to stay silent.
+  }
+  return false
+}
+
 async function speakDurable(
   root: string,
   cwd: string,
@@ -1073,13 +1129,33 @@ async function speakDurable(
     noPlayback?: boolean
     /** Play before anything already queued (a question outranks a recap). */
     front?: boolean
+    /** Explicit replay/tool calls bypass the duplicate cooldown. */
+    force?: boolean
   } = {},
 ): Promise<SpeakResult> {
+  const key = opts.sessionID ? throttleKey(opts.sessionID, text) : ""
+  if (
+    opts.force !== true &&
+    (throttleHit(speakThrottle, key, duplicateCooldownSeconds) || (key && speakInFlight.has(key)))
+  ) {
+    log(`duplicate speech throttled for ${opts.sessionID}`)
+    return { throttled: true }
+  }
+  if (key && opts.force !== true) speakInFlight.add(key)
   activeSpeak += 1
   refreshGenerating(root)
   try {
-    return await speakDurableInner(root, cwd, text, opts)
+    const result = await speakDurableInner(root, cwd, text, opts)
+    if (opts.force !== true && key && duplicateCooldownSeconds > 0) {
+      speakThrottle.set(key, Date.now())
+      if (speakThrottle.size > 1000) {
+        const oldest = speakThrottle.keys().next().value
+        if (oldest) speakThrottle.delete(oldest)
+      }
+    }
+    return result
   } finally {
+    if (key) speakInFlight.delete(key)
     activeSpeak -= 1
     refreshGenerating(root)
   }
@@ -1107,7 +1183,7 @@ async function speakLastReply(
   if (!message) return null
   const cleaned =
     sanitise(message.text) || "The previous reply was all code, so there is nothing to read aloud."
-  const result = await speakDurable(root, location, cleaned, { sessionID })
+  const result = await speakDurable(root, location, cleaned, { sessionID, force: true })
   recordIndex(root, {
     path: String(result.path),
     seconds: result.seconds,
@@ -1140,7 +1216,7 @@ async function speakSummary(
   }
   const cleaned = sanitise(text)
   if (!cleaned) return null
-  const result = await speakDurable(root, location, cleaned, { sessionID })
+  const result = await speakDurable(root, location, cleaned, { sessionID, force: true })
   recordIndex(root, {
     path: String(result.path),
     seconds: result.seconds,
@@ -1394,6 +1470,11 @@ async function speakDurableInner(
   if (resolvedTitle) enqueueArgs.push("--session", resolvedTitle)
   if (opts.sessionID) enqueueArgs.push("--session-id", opts.sessionID)
   if (opts.front) enqueueArgs.push("--front")
+  // Every window and server runs its own copy of this plugin, and they all see
+  // the same events: each would synthesise and enqueue its own copy of one
+  // alert. The queue is the only thing they share, so let it refuse a duplicate
+  // it already holds (same text, same session) inside the cooldown.
+  if (duplicateCooldownSeconds > 0) enqueueArgs.push("--dedupe", String(duplicateCooldownSeconds))
   let enq = skipEnqueue
     ? { code: 0, stdout: JSON.stringify({ seconds: Number(audioSeconds.toFixed(3)) }), stderr: "" }
     : await run("python3", enqueueArgs, { cwd })
@@ -1409,11 +1490,27 @@ async function speakDurableInner(
     throw new Error(lines.pop() || `audioq enqueue exited ${enq.code}`)
   }
   const line = enq.stdout.trim().split("\n").filter(Boolean).pop() || ""
-  let queued: { id?: string; seconds?: number; path?: string } = {}
+  let queued: { id?: string; seconds?: number; path?: string; deduped?: boolean } = {}
   try {
     queued = JSON.parse(line)
   } catch {
     throw new Error(`audioq enqueue returned no JSON: ${line.slice(0, 200)}`)
+  }
+  // Another process spoke this exact line for this session during the cooldown.
+  if (queued.deduped === true) {
+    try {
+      unlinkSync(outFile) // the queue already holds its own copy
+    } catch {
+      /* keep the wav if SMB still holds it */
+    }
+    log(`duplicate speech already queued for ${opts.sessionID ?? "no session"}`)
+    return {
+      title: resolvedTitle,
+      queue: queued.path,
+      id: queued.id,
+      seconds: queued.seconds,
+      throttled: true,
+    }
   }
   const format = effectiveFormat(config)
   const mutedGeneration = opts.noPlayback === true
@@ -2054,15 +2151,17 @@ function startRequestWatcher(root: string, location: string): () => void {
             title: request.sessionTitle ?? null,
             front: request.front === true,
           })
-          recordIndex(root, {
-            path: String(result.path),
-            seconds: result.seconds,
-            at: Date.now(),
-            via: "request",
-            session: request.sessionTitle ?? result.title ?? undefined,
-            sessionID: request.sessionID,
-            child: request.child === true,
-          })
+          if (!result.throttled) {
+            recordIndex(root, {
+              path: String(result.path),
+              seconds: result.seconds,
+              at: Date.now(),
+              via: "request",
+              session: request.sessionTitle ?? result.title ?? undefined,
+              sessionID: request.sessionID,
+              child: request.child === true,
+            })
+          }
           try {
             unlinkSync(claim)
           } catch {
@@ -2109,6 +2208,12 @@ export default Plugin.define({
     // Explicit `auto: true` speaks even in a project without .dev/audiomode.jsonc;
     // an absent option still follows the per-project opt-in.
     const auto = options.auto === true || (options.auto !== false && hasConfig)
+    const cooldown = (value: unknown, fallback: number) => {
+      const n = Number(value)
+      return Number.isFinite(n) ? Math.min(3600, Math.max(0, n)) : fallback
+    }
+    duplicateCooldownSeconds = cooldown(options.duplicateCooldownSeconds, 20)
+    attentionCooldownSeconds = cooldown(options.attentionCooldownSeconds, 180)
     const spoken = new Set<string>()
 
     const daemonEnv = (): NodeJS.ProcessEnv => {
@@ -2680,6 +2785,7 @@ export default Plugin.define({
               const result = await speakDurable(root, location, text, {
                 sessionID: context?.sessionID,
                 voice,
+                force: true,
               })
               recordIndex(root, {
                 path: String(result.path),
@@ -2817,6 +2923,10 @@ export default Plugin.define({
         noPreamble: true,
         front: true,
       })
+      if (result.throttled) {
+        log(`question throttled for ${sessionID}`)
+        return
+      }
       recordIndex(root, {
         path: String(result.path),
         seconds: result.seconds,
@@ -2827,6 +2937,89 @@ export default Plugin.define({
         child: Boolean(meta.parentID),
       })
       log(`spoke question for ${sessionID}`)
+    }
+
+    const announcePermission = async (sessionID: string, requestID: string) => {
+      const mutes = await readMutes(ctx, root, location, sessionID)
+      if (mutes.global || mutes.project || mutes.session) {
+        log(`permission alert muted (${JSON.stringify(mutes)})`)
+        return
+      }
+      if (mode === "remote") return
+      if (mode === "host") {
+        const output = await audioStatus()
+        if (output.available && (output.muted || output.volume === 0)) {
+          log("permission alert skipped: host output is muted")
+          return
+        }
+      }
+      if (throttleHit(attentionThrottle, sessionID, attentionCooldownSeconds)) {
+        logAction(root, "permission", "ok", `${sessionID} throttled`)
+        log(`permission alert throttled for ${sessionID}`)
+        return
+      }
+      if (attentionStamped(root, sessionID, attentionCooldownSeconds)) {
+        logAction(root, "permission", "ok", `${sessionID} throttled in another process`)
+        log(`permission alert throttled for ${sessionID} (shared stamp)`)
+        return
+      }
+      attentionThrottle.set(sessionID, Date.now())
+      const meta = await sessionMeta(ctx, sessionID)
+      const resolved = await sessionTitle(root, sessionID)
+      const title = (resolved || "A session").trim()
+      const text = `${title} needs your attention`
+      if (mode === "client") {
+        const request = writeRequest(root, text, sessionID, resolved, Boolean(meta.parentID), true)
+        logAction(root, "permission", "ok", `${title} (requested ${request.id})`)
+        return
+      }
+      const result = await speakDurable(root, location, text, {
+        sessionID,
+        noPreamble: true,
+        front: true,
+      })
+      if (result.throttled) {
+        logAction(root, "permission", "ok", `${title} throttled`)
+        log(`permission speech throttled for ${sessionID}`)
+        return
+      }
+      recordIndex(root, {
+        path: String(result.path),
+        seconds: result.seconds,
+        at: Date.now(),
+        via: result.via,
+        session: result.title ?? resolved ?? undefined,
+        sessionID,
+        child: Boolean(meta.parentID),
+      })
+      logAction(root, "permission", "ok", `${title} (${requestID || "no id"})`)
+      log(`spoke permission alert for ${sessionID}`)
+    }
+
+    const permissionAbort = new AbortController()
+    const announcedPermissions = new Set<string>()
+    if (options.announcePermissions !== false) {
+      void (async () => {
+        try {
+          for await (const event of ctx.event.subscribe({
+            types: ["permission.asked"],
+            signal: permissionAbort.signal,
+          })) {
+            if (event.type !== "permission.asked") continue
+            const data = (event as { data?: { sessionID?: string; id?: string } }).data ?? {}
+            const sessionID = String(data.sessionID ?? "")
+            const requestID = String(data.id ?? "")
+            if (!sessionID) continue
+            if (requestID && announcedPermissions.has(requestID)) continue
+            if (requestID) announcedPermissions.add(requestID)
+            void announcePermission(sessionID, requestID).catch((error) =>
+              log("permission alert failed", String(error)),
+            )
+          }
+        } catch (error) {
+          if (!permissionAbort.signal.aborted) log("permission subscription failed", String(error))
+        }
+      })()
     }
 
     try {
@@ -2904,6 +3097,10 @@ export default Plugin.define({
               noPreamble: true,
               noPlayback: suppressPlayback,
             })
+            if (result.throttled) {
+              outcome = "duplicate"
+              return
+            }
             recordIndex(root, {
               path: String(result.path),
               seconds: result.seconds,
@@ -2925,6 +3122,10 @@ export default Plugin.define({
               noPreamble: index > 0,
               noPlayback: suppressPlayback,
             })
+            if (result.throttled) {
+              log(`chunk ${index + 1} throttled for ${event.sessionID}`)
+              continue
+            }
             recordIndex(root, {
               path: String(result.path),
               seconds: result.seconds,
@@ -2963,6 +3164,9 @@ export default Plugin.define({
       log("question hook failed", String(error))
     }
 
-    return () => modeStopper?.()
+    return () => {
+      permissionAbort.abort()
+      modeStopper?.()
+    }
   },
 })
