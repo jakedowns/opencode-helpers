@@ -1,5 +1,10 @@
 # OpenCode and agentbook
 
+> **Parked (2026-12-01).** This is the hand-wired half: adding agentbook's MCP server to OpenCode's
+> own config. agentbook's ACP adapter now attaches it to every thread agentbook starts, so this is
+> only for a session agentbook doesn't drive — and then it needs `bin/agentbook-mcp.mjs` in front of
+> it, which is [one level up](../README.md). Kept for reference and as a stopgap.
+
 agentbook treats OpenCode as a runtime: it can start OpenCode threads (through
 `opencode acp`), show their steps on your page, and hand them the `ab_*` tools.
 Separately, OpenCode can reach those same tools through MCP. This note covers the

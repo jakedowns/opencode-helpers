@@ -9,6 +9,10 @@
 #
 # It never uses ?proc=: OpenCode shares one connection per folder, so the
 # address has to let each call name its own session (?agent=opencode).
+#
+# Parked with the rest of the hand-wired path (see ../README.md). agentbook's ACP adapter attaches
+# the MCP server to every thread it starts, so this is only for a session it doesn't drive — and
+# `?agent=opencode` still 404s from such a session unless bin/agentbook-mcp.mjs registers it first.
 set -eu
 
 PORT="${AGENTBOOK_PORT:-4320}"

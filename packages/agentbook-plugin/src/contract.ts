@@ -41,9 +41,11 @@ export const Agentbook = Ipc.define({
         title: Schema.optional(Schema.String),
       }),
     },
-    /** Where the "how to install the MCP" note is, when the panel asks. */
-    help: {
-      output: Schema.Struct({ url: Schema.String }),
-    },
+    // sunset: where the "how to install the MCP" note was, for the panel's install line. agentbook's ACP adapter
+    // attaches the tools to every thread it starts; the hand-wired bridge is parked in `sunset/opencode-mcp-proxy/`,
+    // and reviving it means un-commenting this method, its impl in `main.ts` and its button in `gui.tsx`.
+    // help: {
+    //   output: Schema.Struct({ url: Schema.String }),
+    // },
   },
 });

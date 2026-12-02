@@ -8,16 +8,37 @@
  */
 
 import { createResource, createSignal } from "solid-js";
-import { MenuItem, Panel, Plugin, type MountedSession, type PanelTab } from "@opencode/plugin/gui";
+import { MenuItem, Panel, Plugin, Registry, type IconName, type MountedSession, type PanelTab, type Ui } from "@opencode/plugin/gui";
 import { Agentbook, type AgentbookAction } from "./contract";
 import { main } from "./main";
 
 const TAB = "thread";
+
+/**
+ * The Launcher panel's handoff: it reads these tiles and, while its owner row
+ * says it owns the New tab view, this package withdraws its own row below. The
+ * ids are fixed so neither package imports the other; without the Launcher the
+ * row registers as usual.
+ */
+type LauncherTile = {
+  readonly id: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly icon: IconName;
+  readonly order: number;
+  readonly opened: boolean;
+  run(): void;
+};
+const LauncherTiles = Registry.define<LauncherTile>("@jakedowns/opencode-launcher-panel.tiles");
+const LauncherOwner = Registry.define<{ readonly ownsNewTab: boolean }>(
+  "@jakedowns/opencode-launcher-panel.owner",
+);
 const AGENTBOOK = "http://127.0.0.1:4310";
 
 // The hand-written way in, for the status line: the package README's section on adding the MCP server to a session
 // agentbook didn't start. On GitHub so it works from wherever the panel is open.
-const MANUAL = "https://github.com/jakedowns/opencode-helpers/blob/master/packages/agentbook-plugin/README.md#every-other-session-add-the-server-yourself";
+// sunset: the manual install note, for the panel's "install it" line. See `sunset/opencode-mcp-proxy/`.
+// const MANUAL = "https://github.com/jakedowns/opencode-helpers/blob/master/packages/agentbook-plugin/README.md#every-other-session-add-the-server-yourself";
 
 const muted = { color: "rgba(127,127,127,1)", opacity: "0.9" } as const;
 
@@ -112,28 +133,30 @@ function Glyph(props: { name: GlyphName }) {
   );
 }
 
-/** What the MCP list says of agentbook, in a few words. */
-function mcpLabel(status: string | undefined): string {
-  switch (status) {
-    case "connected":
-      return "connected here";
-    case "pending":
-      return "starting…";
-    case "needs_auth":
-      return "needs sign-in";
-    case "disabled":
-      return "turned off";
-    case "failed":
-      return "failed to start";
-    case "unknown":
-      return "couldn't tell";
-    default:
-      return "not set up for this workspace";
-  }
-}
+// sunset: what the MCP list said of agentbook, for the panel's status line.
+// function mcpLabel(status: string | undefined): string {
+//   switch (status) {
+//     case "connected":
+//       return "connected here";
+//     case "pending":
+//       return "starting…";
+//     case "needs_auth":
+//       return "needs sign-in";
+//     case "disabled":
+//       return "turned off";
+//     case "failed":
+//       return "failed to start";
+//     case "unknown":
+//       return "couldn't tell";
+//     default:
+//       return "not set up for this workspace";
+//   }
+// }
 
 /** The optional-notes step, in the app's dialog: create the page, or ask the agent to. */
 function PageForm(props: {
+  /** The app's own components: its dialog frame draws the surface these forms used to leave transparent. */
+  ui: Ui;
   canAgent: boolean;
   onCreate: (notes: string) => Promise<void>;
   onAgent: (notes: string) => Promise<void>;
@@ -158,40 +181,42 @@ function PageForm(props: {
   };
 
   return (
-    <div style={{ width: "480px", "max-width": "90vw", padding: "18px 18px 16px", display: "grid", gap: "12px", "font-size": "13px", "line-height": "1.5" }}>
-      <div style={{ "font-size": "16px", "font-weight": "600" }}>Convert to agentbook page</div>
-      <p style={{ margin: "0", ...muted }}>Optional notes or context to include, before the page is made.</p>
-      <textarea
-        value={notes()}
-        onInput={(e) => setNotes(e.currentTarget.value)}
-        rows={4}
-        placeholder="What this page is for, what to keep, anything the session doesn't say…"
-        style={field}
-      />
-      <div style={{ display: "flex", gap: "8px", "justify-content": "flex-end", "align-items": "center" }}>
-        <button type="button" style={{ ...button, width: "auto", "justify-self": "auto" }} onClick={props.onClose} disabled={busy() !== null}>
-          Cancel
-        </button>
-        <button
-          type="button"
-          style={{ ...button, width: "auto", "justify-self": "auto" }}
-          onClick={() => void run("agent")}
-          disabled={busy() !== null || !props.canAgent}
-          title={props.canAgent ? "Ask the agent in this session to write the page with ab_page_write" : "Only a thread agentbook started can write a page; this session isn't one"}
-        >
-          {busy() === "agent" ? "Asking…" : "Ask the agent to write it"}
-        </button>
-        <button type="button" style={{ ...button, width: "auto", "justify-self": "auto" }} onClick={() => void run("direct")} disabled={busy() !== null}>
-          {busy() === "direct" ? "Creating…" : "Create page"}
-        </button>
+    <props.ui.Dialog
+      title="Convert to agentbook page"
+      description="Optional notes or context to include, before the page is made."
+      footer={
+        <div style={{ display: "flex", gap: "8px", "justify-content": "flex-end", "align-items": "center" }}>
+          <props.ui.Button variant="neutral" onClick={props.onClose} disabled={busy() !== null}>
+            Cancel
+          </props.ui.Button>
+          <span title={props.canAgent ? "Ask the agent in this session to write the page with ab_page_write" : "Only a thread agentbook started can write a page; this session isn't one"}>
+            <props.ui.Button variant="neutral" onClick={() => void run("agent")} disabled={busy() !== null || !props.canAgent}>
+              {busy() === "agent" ? "Asking…" : "Ask the agent to write it"}
+            </props.ui.Button>
+          </span>
+          <props.ui.Button variant="contrast" onClick={() => void run("direct")} disabled={busy() !== null}>
+            {busy() === "direct" ? "Creating…" : "Create page"}
+          </props.ui.Button>
+        </div>
+      }
+    >
+      <div style={{ display: "grid", gap: "10px", "font-size": "13px", "line-height": "1.5" }}>
+        <textarea
+          value={notes()}
+          onInput={(e) => setNotes(e.currentTarget.value)}
+          rows={4}
+          placeholder="What this page is for, what to keep, anything the session doesn't say…"
+          style={field}
+        />
+        {err() ? <p style={{ margin: "0", color: "rgba(220,80,60,1)", "font-size": "12.5px", "white-space": "pre-wrap" }}>{err()}</p> : null}
       </div>
-      {err() ? <p style={{ margin: "0", color: "rgba(220,80,60,1)", "font-size": "12.5px", "white-space": "pre-wrap" }}>{err()}</p> : null}
-    </div>
+    </props.ui.Dialog>
   );
 }
 
 /** The thread step, in the app's dialog: its title and description, editable before it's pushed. */
 function ThreadForm(props: {
+  ui: Ui;
   title: string;
   description: string;
   onCreate: (title: string, description: string) => Promise<void>;
@@ -217,45 +242,47 @@ function ThreadForm(props: {
   };
 
   return (
-    <div style={{ width: "520px", "max-width": "90vw", padding: "18px 18px 16px", display: "grid", gap: "12px", "font-size": "13px", "line-height": "1.5" }}>
-      <div style={{ "font-size": "16px", "font-weight": "600" }}>Convert to agentbook thread</div>
-      <p style={{ margin: "0", ...muted }}>Its title and description, as they'll show on agentbook. Edit either before it's pushed.</p>
-      <label style={{ display: "grid", gap: "4px" }}>
-        <span style={muted}>Title</span>
-        <input
-          value={title()}
-          onInput={(e) => setTitle(e.currentTarget.value)}
-          placeholder="What this session was about"
-          maxLength={200}
-          style={field}
-        />
-      </label>
-      <label style={{ display: "grid", gap: "4px" }}>
-        <span style={muted}>Description</span>
-        <textarea
-          value={description()}
-          onInput={(e) => setDescription(e.currentTarget.value)}
-          rows={10}
-          placeholder="What happened, what's still open…"
-          style={field}
-        />
-      </label>
-      <div style={{ display: "flex", gap: "8px", "justify-content": "flex-end", "align-items": "center" }}>
-        <button type="button" style={{ ...button, width: "auto", "justify-self": "auto" }} onClick={props.onClose} disabled={busy()}>
-          Cancel
-        </button>
-        <button
-          type="button"
-          style={{ ...button, width: "auto", "justify-self": "auto" }}
-          onClick={() => void run()}
-          disabled={busy() || !title().trim()}
-          title={title().trim() ? "Create the thread on agentbook" : "A thread needs a title"}
-        >
-          {busy() ? "Creating…" : "Create thread"}
-        </button>
+    <props.ui.Dialog
+      title="Convert to agentbook thread"
+      description="Its title and description, as they'll show on agentbook. Edit either before it's pushed."
+      size="large"
+      footer={
+        <div style={{ display: "flex", gap: "8px", "justify-content": "flex-end", "align-items": "center" }}>
+          <props.ui.Button variant="neutral" onClick={props.onClose} disabled={busy()}>
+            Cancel
+          </props.ui.Button>
+          <span title={title().trim() ? "Create the thread on agentbook" : "A thread needs a title"}>
+            <props.ui.Button variant="contrast" onClick={() => void run()} disabled={busy() || !title().trim()}>
+              {busy() ? "Creating…" : "Create thread"}
+            </props.ui.Button>
+          </span>
+        </div>
+      }
+    >
+      <div style={{ display: "grid", gap: "12px", "font-size": "13px", "line-height": "1.5" }}>
+        <label style={{ display: "grid", gap: "4px" }}>
+          <span style={muted}>Title</span>
+          <input
+            value={title()}
+            onInput={(e) => setTitle(e.currentTarget.value)}
+            placeholder="What this session was about"
+            maxLength={200}
+            style={field}
+          />
+        </label>
+        <label style={{ display: "grid", gap: "4px" }}>
+          <span style={muted}>Description</span>
+          <textarea
+            value={description()}
+            onInput={(e) => setDescription(e.currentTarget.value)}
+            rows={10}
+            placeholder="What happened, what's still open…"
+            style={field}
+          />
+        </label>
+        {err() ? <p style={{ margin: "0", color: "rgba(220,80,60,1)", "font-size": "12.5px", "white-space": "pre-wrap" }}>{err()}</p> : null}
       </div>
-      {err() ? <p style={{ margin: "0", color: "rgba(220,80,60,1)", "font-size": "12.5px", "white-space": "pre-wrap" }}>{err()}</p> : null}
-    </div>
+    </props.ui.Dialog>
   );
 }
 
@@ -273,6 +300,9 @@ export default Plugin.define({
       const [busy, setBusy] = createSignal<AgentbookAction | null>(null);
       const [err, setErr] = createSignal<string | null>(null);
       const [showLinks, setShowLinks] = createSignal(false);
+      // What the last action made, so the panel confirms it: the dialog closes on success, and the browser
+      // `openExternal` asks for may not come to the front.
+      const [made, setMade] = createSignal<{ what: string; url: string } | null>(null);
 
       // The session's messages as one markdown text, and a title from its first line. A session whose
       // messages can't be read still writes what is known about it (its id and folder).
@@ -301,19 +331,20 @@ export default Plugin.define({
         };
       };
 
-      // Whether OpenCode has agentbook's MCP for sessions in this folder. A thread agentbook started gets it per
-      // session from its driver, which isn't in this list.
-      const [mcp] = createResource(
-        () => props.session().directory,
-        async (directory) => {
-          try {
-            const list = await props.session().server.client.mcp.list({ location: { directory } });
-            return (list.data || []).find((s) => s.name === "agentbook")?.status.status ?? "missing";
-          } catch {
-            return "unknown";
-          }
-        },
-      );
+      // sunset: whether OpenCode has agentbook's MCP for sessions in this folder, for the status line. A thread
+      // agentbook's ACP adapter started gets the server per session from its driver, which isn't in this list, so
+      // "missing" here didn't mean "no tools" — one reason the line is out of the UI. See `sunset/opencode-mcp-proxy/`.
+      // const [mcp] = createResource(
+      //   () => props.session().directory,
+      //   async (directory) => {
+      //     try {
+      //       const list = await props.session().server.client.mcp.list({ location: { directory } });
+      //       return (list.data || []).find((s) => s.name === "agentbook")?.status.status ?? "missing";
+      //     } catch {
+      //       return "unknown";
+      //     }
+      //   },
+      // );
 
       // The thread this session already has: one this panel made, or one agentbook started for it, with the
       // birdname agentbook gave it.
@@ -325,7 +356,7 @@ export default Plugin.define({
       const threadName = () => thread()?.label || "";
 
       // Pages and groups the thread is explicitly on (the page's posts, the group's posts), for the disclosure.
-      const [links] = createResource(
+      const [links, { refetch: refetchLinks }] = createResource(
         () => props.session().id,
         async (sessionId) => api.links({ sessionId }).catch(() => ({ pages: [] as { id: string; title: string }[], groups: [] as { id: string; name: string }[] })),
       );
@@ -337,8 +368,11 @@ export default Plugin.define({
         setErr(null);
         try {
           const made = await api.run({ action, sessionId: session.id, notes, directory: session.directory, ...(draft ?? (await collect(session))) });
+          // Confirm it in the panel first: the dialog is about to close, and the page it opens may be behind other windows.
+          setMade({ what: action === "promote" ? "Thread" : action === "page" ? "Page" : "Group", url: made.url });
+          void refetch();
+          void refetchLinks();
           ctx.system.openExternal(made.url);
-          if (action === "promote") void refetch();
         } catch (e) {
           setErr((e as Error).message);
           throw e;
@@ -364,6 +398,7 @@ export default Plugin.define({
         const draft = await collect(session);
         ctx.dialogs.open((dialog) => (
           <ThreadForm
+            ui={ctx.ui}
             title={draft.title}
             description={draft.text}
             onCreate={(title, description) => write("promote", session, "", { title, text: description })}
@@ -375,6 +410,7 @@ export default Plugin.define({
       const openPage = (session: MountedSession) => {
         ctx.dialogs.open((dialog) => (
           <PageForm
+            ui={ctx.ui}
             canAgent={!!threadUrl()}
             onCreate={(notes) => write("page", session, notes)}
             onAgent={(notes) => askAgent(session, notes)}
@@ -390,8 +426,9 @@ export default Plugin.define({
         ...Actions.slice(1).map((a) => ({ ...a, open: false })),
       ];
 
-      const status = () => mcp() ?? "missing";
-      const tone = () => (status() === "connected" ? "rgba(60,160,100,1)" : status() === "missing" || status() === "unknown" ? "rgba(127,127,127,1)" : "rgba(190,130,40,1)");
+      // sunset: the status line's two readings, unused while the line is out of the UI.
+      // const status = () => mcp() ?? "missing";
+      // const tone = () => (status() === "connected" ? "rgba(60,160,100,1)" : status() === "missing" || status() === "unknown" ? "rgba(127,127,127,1)" : "rgba(190,130,40,1)");
 
       return (
         <div style={{ padding: "18px 16px", display: "grid", gap: "12px", "align-content": "start", "font-size": "13px", "line-height": "1.5" }}>
@@ -478,26 +515,30 @@ export default Plugin.define({
             Open agentbook
           </button>
 
-          <p style={{ margin: "6px 0 0", "font-size": "12px", color: tone() }}>
-            Agentbook MCP: {mcpLabel(status())}
-            {status() === "connected" ? null : (
-              <>
-                {" · "}
-                <button
-                  type="button"
-                  style={link}
-                  onClick={() => {
-                    void api.help().then((h) => ctx.system.openExternal(h.url)).catch((e) => setErr((e as Error).message));
-                  }}
-                >
-                  install it (session or global) (automatic)
-                </button>
-                {" | "}
-                <button type="button" style={link} onClick={() => ctx.system.openExternal(MANUAL)}>
-                  (manual)
-                </button>
-              </>
-            )}
+          {made() ? (
+            <p style={{ margin: "4px 0 0", "font-size": "12px", color: "rgba(60,160,100,1)" }}>
+              {made()!.what} made ·{" "}
+              <button type="button" style={{ ...link, color: "inherit" }} onClick={() => ctx.system.openExternal(made()!.url)}>
+                open it on agentbook
+              </button>
+            </p>
+          ) : null}
+
+          {/*
+            sunset: this was "Agentbook MCP: <status> · install it (session or global)", which existed to wire
+            agentbook's MCP server into OpenCode's config by hand. agentbook's generic ACP adapter supersedes it: the
+            runtime attaches the `ab_*` tools to every thread it starts (`mcpServers` in `session/new`), so a thread
+            it drives has them with nothing to install. The hand-wired bridge still works and is parked, with its
+            install note, in `sunset/opencode-mcp-proxy/` — un-comment this block (and `help` in the contract, main
+            and `mcpLabel`/`MANUAL` above) to revive it. Kept out of the UI because the adapter's per-session entry
+            isn't in `client.mcp.list`, so a status line here would read "not set up" for exactly the threads that
+            do have the tools.
+          */}
+          <p style={{ margin: "6px 0 0", "font-size": "12px", ...muted }}>
+            The <code>ab_*</code> tools come from agentbook's ACP adapter, on every thread it starts. The older MCP
+            bridge, which wired them into any session by hand, is parked in{" "}
+            <code>sunset/opencode-mcp-proxy/</code> — kept for reference, and to revive as a stopgap if a session
+            later needs them.
           </p>
         </div>
       );
@@ -528,18 +569,37 @@ export default Plugin.define({
       render: (input) => <Body session={() => input.session} />,
     });
 
-    ctx.add(MenuItem, {
-      menu: "session.panel",
-      id: "open",
+    const openPanel = () => {
+      const current = ctx.sessions.current();
+      if (!current) return;
+      ctx.layout.open(`${ctx.id}:${TAB}`, current, { tab: "select" });
+    };
+    const panelOpened = () => {
+      const current = ctx.sessions.current();
+      return !!current && ctx.layout.state(`${ctx.id}:${TAB}`, current) !== "closed";
+    };
+
+    ctx.add(LauncherTiles, (): LauncherTile => ({
+      id: TAB,
       title: ctx.t("title"),
       description: ctx.t("description"),
       icon: "globe",
       order: 130,
-      run: () => {
-        const current = ctx.sessions.current();
-        if (!current) return;
-        ctx.layout.open(`${ctx.id}:${TAB}`, current, { tab: "select" });
-      },
+      opened: panelOpened(),
+      run: openPanel,
+    }));
+
+    ctx.add(MenuItem, (): MenuItem | undefined => {
+      if (ctx.list(LauncherOwner).some((owner) => owner.ownsNewTab)) return undefined;
+      return {
+        menu: "session.panel",
+        id: "open",
+        title: ctx.t("title"),
+        description: ctx.t("description"),
+        icon: "globe",
+        order: 130,
+        run: openPanel,
+      };
     });
   },
   main,

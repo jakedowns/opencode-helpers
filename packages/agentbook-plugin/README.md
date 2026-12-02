@@ -1,50 +1,61 @@
-# agentbook's MCP server, for OpenCode
+# agentbook's panel, in OpenCode Desktop
 
-agentbook hands its tools (`ab_*`) to an agent over MCP. There are two ways an
-OpenCode session gets them.
+A panel beside a session: its agentbook thread, its name, and the session as a
+thread, page or group on agentbook — without leaving the conversation.
 
-## Threads agentbook starts: nothing to do
-
-When agentbook starts an OpenCode thread (through `opencode acp`), its driver
-attaches the MCP server to that session itself — `mcpServers` in `session/new` —
-so the tools are there and write to that thread. The panel's status line may not
-show this, because the entry is per session and injected by the driver, not in
-OpenCode's config.
-
-For the full setup — global vs project vs one-run, the manual config, the `add-mcp.sh` helper, and uninstalling — see [docs/opencode-mcp/README.md](docs/opencode-mcp/README.md). The short version follows.
-
-## Every other session: add the server yourself
-
-The address is always **`http://127.0.0.1:4320/api/mcp?agent=opencode`** — the
-`agent=` form, never `?proc=`. OpenCode says on each tool call which session made
-it, and agentbook resolves the thread from that.
-
-Start narrow and widen if it earns it:
-
-```sh
-# this workspace only — run it in the project folder
-opencode mcp add agentbook --url "http://127.0.0.1:4320/api/mcp?agent=opencode"
-
-# every session on this machine
-opencode mcp add agentbook --url "http://127.0.0.1:4320/api/mcp?agent=opencode" --global
-
-# one launch, nothing written to disk
-OPENCODE_CONFIG_CONTENT='{"mcp":{"servers":{"agentbook":{"type":"remote","url":"http://127.0.0.1:4320/api/mcp?agent=opencode"}}}}' opencode
+```jsonc
+// ~/.config/opencode/opencode.jsonc → plugins
+{
+  "package": "/Users/you/opencode-helpers/packages/agentbook-plugin"
+}
 ```
 
-| Scope | Where it goes | Covers |
-|---|---|---|
-| Global | `~/.config/opencode/opencode.jsonc` | every OpenCode session on this machine |
-| Project | `opencode.json` at the project root | that folder and everything under it |
-| One run | `OPENCODE_CONFIG_CONTENT` | that process only |
+The app loads `dist/gui-experimental.cjs` from the checkout, so a change to the
+panel's code needs a rebuild and a window reload (⌘R). A new config entry needs
+`opencode service restart`.
 
-To remove it: `opencode mcp remove agentbook` (add `--global` if that's where it
-went).
+## The `ab_*` tools: nothing to install
 
-## What a tool call needs
+agentbook starts OpenCode threads itself over ACP, and its ACP adapter attaches
+agentbook's MCP server to every thread it starts (`mcpServers` in `session/new`,
+`plugin/cli/runtimes/acp/driver.ts`). Those threads get the `ab_*` tools, writing
+to their own thread, with no config on this side. The panel finds them by the id
+the ACP adapter gives the thread (`acp-opencode-<session>`), not the session's.
 
-A session that agentbook didn't start isn't followed yet, so its `ab_*` calls
-answer *"This session isn't registered with agentbook yet."* The MCP being
-connected is necessary but not enough; that registration is the next step.
+A session **agentbook didn't start** — one from the desktop or the TUI — has no
+thread and no tools. The bridge that used to give it both (a stdio proxy that said
+hello for its session) is parked in [`sunset/opencode-mcp-proxy/`](sunset/opencode-mcp-proxy/README.md),
+with its install notes and the root-cause write-up. It still works; it's out of
+the panel's UI because the ACP adapter supersedes it for the threads that matter.
 
-`/mcps` in OpenCode lists the server and its state, and signs it in if it asks.
+## What the panel does
+
+- **This session's thread** — the thread it already has, its birdname, and a link
+  to it. One the ACP adapter started shows up here; so does one the panel made.
+- **Open agentbook thread** — write the session's title and description into a new
+  thread of your own (a talk), confirmable before it's pushed.
+- **Convert to agentbook page / group** — a page or a group brief from the session.
+  A page is put on the session's thread when that thread isn't on one already.
+- **Linked** — the pages and groups the thread is on.
+- Every action confirms in the panel and opens on agentbook.
+
+Main-process work (signing in to the local agentbook, the page API) logs to the
+desktop app's log as `agentbook panel: …`, so a failure is visible there and not
+only in the window.
+
+## Build
+
+The workspace's root `node_modules` came from a Linux VM, so `npm run build`
+can't run `vite` here. Use the package script, which builds in a temp copy:
+
+```sh
+sh scripts/build-here.sh        # or: npm run build:here
+```
+
+For a typecheck with the same isolated install:
+
+```sh
+cd "${TMPDIR:-/tmp}/agentbook-plugin-build" && npx tsc --noEmit -p tsconfig.json
+```
+
+`dist/` is gitignored here, even though the app loads it from the checkout.

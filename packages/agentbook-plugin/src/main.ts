@@ -10,6 +10,7 @@
  */
 
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,15 +20,18 @@ import { Agentbook } from "./contract";
 
 const run = promisify(execFile);
 
-// The bundle is CommonJS in the desktop app's main process, where this is its dist/ folder.
-declare const __dirname: string;
+// sunset: `__dirname` isn't available here. The desktop app runs this bundle as
+// `Function("require", "module", "exports", source)(…)`, so CJS globals beyond those three don't exist — the old
+// `help()` read `path.resolve(__dirname, "..", "README.md")` and threw "`__dirname` is not defined" on click. The
+// bridge it documented is parked in `sunset/opencode-mcp-proxy/`.
 
 const AGENTBOOK = "http://127.0.0.1:4310";
 
 // Which thread each OpenCode session has in agentbook: the ones this panel
 // promoted, by session id, with the birdname agentbook gave the thread when it
-// has one. A session agentbook started is found on the page instead, by its own
-// id. Kept beside the rest of OpenCode's config.
+// has one. A session agentbook started is found on the page instead, under the
+// id its ACP adapter gave the thread (`acpThreadId`). Kept beside the rest of
+// OpenCode's config.
 const THREADS = path.join(os.homedir(), ".config", "opencode", "agentbook-panel-threads.json");
 
 // What is kept of a session's thread: where it is, and the name agentbook gave it (it names every thread it follows
@@ -64,18 +68,56 @@ function rememberThread(sessionId: string, ref: ThreadRef): void {
   }
 }
 
-// A thread's name on the page, by the session id it is under: its birdname and title, or null when the page doesn't
-// know that session (a talk, one it doesn't follow) or can't be reached.
-async function pageThread(cookie: () => Promise<string>, sessionId: string): Promise<{ label?: string; title?: string } | null> {
+// agentbook's id for a thread its ACP adapter started for an OpenCode session: `<runtime>-<session>`, where the runtime
+// is `acp-opencode` (`nextId` in agentbook's acp store). A session it drives therefore isn't on the page under its own
+// id, so both are asked. Mirrors `threadIdFor` in agentbook's `plugin/cli/runtimes/acp/driver.ts` — an id with
+// characters outside `\w-` is hashed, and the two must agree or the panel looks for a thread that isn't there.
+const ACP_OPENCODE = "acp-opencode";
+function acpThreadId(sessionId: string): string {
+  const clean = sessionId.replace(/[^\w-]+/g, "_").replace(/^_+|_+$/g, "");
+  if (clean && `${ACP_OPENCODE}-${clean}`.length <= 80 && clean === sessionId) return `${ACP_OPENCODE}-${clean}`;
+  const hash = createHash("sha256").update(sessionId).digest("hex").slice(0, 16);
+  return `${ACP_OPENCODE}-${clean.slice(0, 24) || "s"}-${hash}`;
+}
+
+// A thread's name on the page, by the id it is under: its birdname and title, or null when the page doesn't
+// know that id (a talk, one it doesn't follow) or can't be reached. `page` is the page it is on, when there is one.
+async function threadDetail(cookie: string, id: string): Promise<{ label?: string; title?: string; page?: string | null } | null> {
   try {
-    const c = await cookie();
-    const res = await fetch(`${AGENTBOOK}/api/sessions/${encodeURIComponent(sessionId)}`, { headers: { cookie: c } });
+    const res = await fetch(`${AGENTBOOK}/api/sessions/${encodeURIComponent(id)}`, { headers: { cookie } });
     if (!res.ok) return null;
-    const detail = (await res.json().catch(() => ({}))) as { label?: string | null; title?: string | null };
-    return { ...(detail.label ? { label: detail.label } : {}), ...(detail.title ? { title: detail.title } : {}) };
+    const detail = (await res.json().catch(() => ({}))) as { label?: string | null; title?: string | null; page?: string | null };
+    return { ...(detail.label ? { label: detail.label } : {}), ...(detail.title ? { title: detail.title } : {}), ...(detail.page ? { page: detail.page } : {}) };
   } catch {
     return null;
   }
+}
+
+async function pageThread(cookie: () => Promise<string>, sessionId: string) {
+  try {
+    return await threadDetail(await cookie(), sessionId);
+  } catch {
+    return null;
+  }
+}
+
+// The id the page knows a session's thread by: the session's own (a thread agentbook registered for it), or the ACP
+// adapter's for one it started. Null when the page has no thread for it — a session nothing follows yet.
+async function threadIdOf(cookie: string, sessionId: string): Promise<string | null> {
+  for (const id of [sessionId, acpThreadId(sessionId)]) {
+    if (await threadDetail(cookie, id)) return id;
+  }
+  return null;
+}
+
+// Put a page on a session's thread, unless that thread is on a page already: a page is the thread's, so taking it off
+// one the person put it on would be a silent move.
+async function putOnThread(cookie: string, pageId: string, sessionId: string): Promise<void> {
+  const id = await threadIdOf(cookie, sessionId);
+  if (!id) return;
+  const detail = await threadDetail(cookie, id);
+  if (detail?.page) return;
+  await call(cookie, "POST", `/api/pages/${encodeURIComponent(pageId)}/threads`, { post: id });
 }
 
 interface Page {
@@ -194,17 +236,38 @@ export const main: Plugin.MainSetup = (ctx) => {
 
   ctx.provide(Agentbook, {
     async run(input) {
-      const c = await signedIn();
-      if (input.action === "promote") {
-        const made = await promote(c, input);
-        // The talk it made has no name of its own; the session's thread may have one, if agentbook follows it too.
-        const page = await pageThread(signedIn, input.sessionId);
-        rememberThread(input.sessionId, { url: made.url, ...(page?.label ? { label: page.label } : {}) });
-        return made;
+      // The desktop app's log: the panel's own steps and failures, since the window shows an error once and the page
+      // never says what the plugin tried. `data` is serialized as it is.
+      const log = (level: "info" | "error", message: string, data?: Record<string, unknown>) => ctx.log.write(level, message, data);
+      log("info", "agentbook panel: run", { action: input.action, session: input.sessionId, directory: input.directory });
+      try {
+        const c = await signedIn();
+        if (input.action === "promote") {
+          const made = await promote(c, input);
+          // The talk it made has no name of its own; the session's thread may have one, if agentbook follows it too.
+          const page = await pageThread(signedIn, input.sessionId);
+          rememberThread(input.sessionId, { url: made.url, ...(page?.label ? { label: page.label } : {}) });
+          log("info", "agentbook panel: promoted", { session: input.sessionId, id: made.id, url: made.url, label: page?.label });
+          return made;
+        }
+        if (input.action === "page") {
+          const made = await toPage(c, input);
+          // The page is its own record on agentbook; put the session's thread on it, so the page and the panel agree
+          // on which thread it belongs to. A thread already on a page keeps that one.
+          await putOnThread(c, made.id, input.sessionId).catch((e) => log("error", "agentbook panel: couldn't put the thread on the page", { page: made.id, session: input.sessionId, error: (e as Error).message }));
+          log("info", "agentbook panel: page made", { session: input.sessionId, id: made.id, url: made.url });
+          return made;
+        }
+        if (input.action === "group") {
+          const made = await toGroup(c, input);
+          log("info", "agentbook panel: group made", { session: input.sessionId, id: made.id, url: made.url });
+          return made;
+        }
+        throw new Error(`agentbook: unknown action "${input.action}".`);
+      } catch (e) {
+        log("error", "agentbook panel: run failed", { action: input.action, session: input.sessionId, error: (e as Error).message });
+        throw e;
       }
-      if (input.action === "page") return toPage(c, input);
-      if (input.action === "group") return toGroup(c, input);
-      throw new Error(`agentbook: unknown action "${input.action}".`);
     },
     async links(input) {
       const c = await signedIn();
@@ -225,19 +288,33 @@ export const main: Plugin.MainSetup = (ctx) => {
       const known = threads()[input.sessionId];
       // The page can name a thread this panel made too: the session may be one agentbook also follows.
       const page = await pageThread(signedIn, input.sessionId);
+      // A thread agentbook's ACP adapter started is on the page under the ACP id, not the session's: ask that too.
+      const viaAcp = page ? null : await pageThread(signedIn, acpThreadId(input.sessionId));
+      const found = page || viaAcp;
+      ctx.log.write("debug", "agentbook panel: thread lookup", {
+        session: input.sessionId,
+        own: !!page,
+        acp: !!viaAcp,
+        known: !!known,
+        ...(found?.label ? { label: found.label } : {}),
+      });
       if (known) {
-        const label = page?.label || known.label;
+        const label = found?.label || known.label;
         // Keep the name, so the pill still has one when the page is off or this machine isn't signed in.
         if (label && label !== known.label) rememberThread(input.sessionId, { url: known.url, label });
-        return { url: known.url, ...(label ? { label } : {}), ...(page?.title ? { title: page.title } : {}) };
+        return { url: known.url, ...(label ? { label } : {}), ...(found?.title ? { title: found.title } : {}) };
       }
-      // A thread agentbook started is on the page under the session's own id.
-      if (page) return { url: `${AGENTBOOK}/#/threads/${encodeURIComponent(input.sessionId)}`, ...page };
+      // Under its own id, or the ACP adapter's when that is the one that answered.
+      const id = page ? input.sessionId : acpThreadId(input.sessionId);
+      if (found) return { url: `${AGENTBOOK}/#/threads/${encodeURIComponent(id)}`, ...found };
       return { url: "" };
     },
-    help() {
-      const file = path.resolve(__dirname, "..", "README.md");
-      return { url: fs.existsSync(file) ? `file://${file}` : "https://github.com/jakedowns/opencode-helpers" };
-    },
+    // sunset: reads the parked proxy's install note. `__dirname` doesn't exist in this bundle (see the note above), so
+    // it threw; the line that called it is out of `gui.tsx` too. Revive all three together, with a path this bundle
+    // can actually find.
+    // help() {
+    //   const file = path.resolve(__dirname, "..", "README.md");
+    //   return { url: fs.existsSync(file) ? `file://${file}` : "https://github.com/jakedowns/opencode-helpers" };
+    // },
   });
 };
