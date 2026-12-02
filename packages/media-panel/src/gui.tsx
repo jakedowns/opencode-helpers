@@ -8,13 +8,42 @@
  */
 
 import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
-import { MenuItem, Panel, Plugin, type MountedSession, type PanelTab } from "@opencode/plugin/gui";
+import { MenuItem, Panel, Plugin, Registry, type IconName, type MountedSession, type PanelTab } from "@opencode/plugin/gui";
 import { loadMessages, mediaHash, type Attachment, type AttachmentKind, type LinkItem } from "./collect";
+import { Annotator, inlineBase64 } from "./annotate";
+
+/** Replaced at build time by Vite's `define`: the footer's proof of which build loaded. */
+declare const __MEDIA_BUILD__: string;
 
 const TAB = "media";
+
+/**
+ * The Launcher panel's handoff: it reads these tiles and, while its owner row
+ * says it owns the New tab view, this package withdraws its own row below. The
+ * ids are fixed so neither package imports the other; without the Launcher the
+ * row registers as usual.
+ */
+type LauncherTile = {
+  readonly id: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly icon: IconName;
+  readonly order: number;
+  readonly opened: boolean;
+  run(): void;
+};
+const LauncherTiles = Registry.define<LauncherTile>("@jakedowns/opencode-launcher-panel.tiles");
+const LauncherOwner = Registry.define<{ readonly ownsNewTab: boolean }>(
+  "@jakedowns/opencode-launcher-panel.owner",
+);
 const PAGE = 50;
 /** The media grid starts smaller: tiles are tall, so ten fill the first screen. */
 const MEDIA_PAGE = 10;
+/** The list view's rows are short; forty is about a screenful. */
+const MEDIA_LIST_PAGE = 40;
+/** How many of the newest sessions "All media" reads at once, and how many per round trip. */
+const ALL_SESSIONS = 12;
+const ALL_BATCH = 4;
 
 const muted = { color: "rgba(127,127,127,1)", opacity: "0.9" } as const;
 
@@ -78,6 +107,45 @@ const rowStyle = {
   font: "inherit",
   cursor: "pointer",
   "text-align": "left",
+} as const;
+
+/** A failure report reads like a log: monospace, wraps anywhere, scrolls. */
+const reportText = {
+  margin: "0",
+  "font-size": "12px",
+  "line-height": "1.5",
+  "white-space": "pre-wrap",
+  "overflow-wrap": "anywhere",
+  "max-height": "45vh",
+  overflow: "auto",
+  "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
+} as const;
+
+/** The footer's build stamp: the fastest answer to "did the reload pick this up?". */
+const footerRow = {
+  display: "flex",
+  "align-items": "baseline",
+  gap: "6px",
+  padding: "5px 12px",
+  "border-top": "1px solid rgba(127,127,127,0.18)",
+  color: "rgba(127,127,127,1)",
+  opacity: "0.8",
+  "font-size": "10.5px",
+  "line-height": "1.4",
+  "user-select": "none",
+} as const;
+
+const mediaThumb = {
+  width: "34px",
+  height: "34px",
+  "border-radius": "7px",
+  overflow: "hidden",
+  display: "flex",
+  "align-items": "center",
+  "justify-content": "center",
+  background: "rgba(127,127,127,0.12)",
+  color: "inherit",
+  flex: "none",
 } as const;
 
 const tileCaption = {
@@ -144,7 +212,7 @@ const linkPath = {
   "white-space": "normal",
   "overflow-wrap": "anywhere",
   display: "-webkit-box",
-  "-webkit-line-clamp": "2",
+  "-webkit-line-clamp": "3",
   "-webkit-box-orient": "vertical",
   overflow: "hidden",
 } as const;
@@ -416,6 +484,37 @@ function MediaTile(props: { item: Attachment; src: string | undefined; onOpen: (
   );
 }
 
+/** The list view of the media grid: same items, one per row, with a small still. */
+function MediaRow(props: { item: Attachment; src: string | undefined; onOpen: () => void }) {
+  const meta = () => [typeLabel(props.item), bytesLabel(props.item.size), relative(props.item.createdAt)].filter(Boolean).join(" · ");
+  return (
+    <button
+      type="button"
+      onClick={props.onOpen}
+      title={props.item.path ?? props.item.url ?? props.item.name}
+      style={{ ...rowStyle, "grid-template-columns": "34px minmax(0, 1fr)", padding: "4px 8px" }}
+    >
+      <span style={mediaThumb}>
+        <Show
+          when={props.item.kind === "image" && props.src}
+          fallback={<Glyph name={props.item.kind} size={16} />}
+        >
+          <img
+            src={props.src}
+            alt=""
+            loading="lazy"
+            style={{ width: "100%", height: "100%", "object-fit": "cover", display: "block" }}
+          />
+        </Show>
+      </span>
+      <span style={{ display: "grid", gap: "1px", "min-width": "0" }}>
+        <span style={ellipsis}>{props.item.name}</span>
+        <span style={{ ...muted, "font-size": "11.5px", ...ellipsis }}>{meta()}</span>
+      </span>
+    </button>
+  );
+}
+
 function FileRow(props: { item: Attachment; onOpen: () => void }) {
   const meta = () => [typeLabel(props.item), bytesLabel(props.item.size), relative(props.item.createdAt)].filter(Boolean).join(" · ");
   return (
@@ -436,8 +535,13 @@ function FileRow(props: { item: Attachment; onOpen: () => void }) {
 
 function LinkRow(props: { item: LinkItem; onOpen: () => void }) {
   return (
-    <button type="button" onClick={props.onOpen} title={props.item.url} style={{ ...rowStyle, "grid-template-columns": "minmax(0, 1fr)" }}>
-      <span style={{ display: "grid", gap: "2px", "min-width": "0" }}>
+    <button
+      type="button"
+      onClick={props.onOpen}
+      title={props.item.url}
+      style={{ ...rowStyle, "grid-template-columns": "minmax(0, 1fr)", padding: "8px 10px" }}
+    >
+      <span style={{ display: "grid", gap: "3px", "min-width": "0" }}>
         <span style={{ display: "flex", gap: "8px", "align-items": "baseline", "min-width": "0" }}>
           <span style={{ "font-weight": "600", "min-width": "0", ...ellipsis }}>{props.item.domain}</span>
           <span style={{ ...muted, "font-size": "11px", "margin-left": "auto", flex: "none", "white-space": "nowrap" }}>
@@ -478,49 +582,82 @@ function MediaPager(props: { page: number; pages: number; total: number; onPrev:
   );
 }
 
-function LightboxMedia(props: { item: Attachment; src: string | undefined }) {
+function LightboxMedia(props: { item: Attachment; src: string | undefined; onSend?: (text: string, file: File | null) => void }) {
+  const [annotating, setAnnotating] = createSignal(false);
+  const annotatable = () => !!props.src && (props.item.kind === "image" || props.item.kind === "video");
   return (
-    <Show
-      when={props.src}
-      fallback={
-        <div
-          style={{
-            width: "240px",
-            height: "180px",
-            display: "flex",
-            "align-items": "center",
-            "justify-content": "center",
-            border: "1px solid rgba(255,255,255,0.16)",
-            "border-radius": "10px",
-            color: "rgba(255,255,255,0.6)",
-          }}
-        >
-          <Glyph name={props.item.kind} size={42} />
-        </div>
-      }
-    >
+    <div style={{ display: "flex", "flex-direction": "column", gap: "10px", "align-items": "center" }}>
       <Show
-        when={props.item.kind === "image"}
+        when={annotating() && annotatable()}
         fallback={
-          props.item.kind === "video" ? (
-            <video
-              src={props.src}
-              controls
-              autoplay
-              style={{ "max-width": "100%", "max-height": "68vh", "border-radius": "10px" }}
-            />
-          ) : (
-            <audio src={props.src} controls autoplay style={{ width: "min(70vw, 460px)" }} />
-          )
+          <Show
+            when={props.src}
+            fallback={
+              <div
+                style={{
+                  width: "240px",
+                  height: "180px",
+                  display: "flex",
+                  "align-items": "center",
+                  "justify-content": "center",
+                  border: "1px solid rgba(255,255,255,0.16)",
+                  "border-radius": "10px",
+                  color: "rgba(255,255,255,0.6)",
+                }}
+              >
+                <Glyph name={props.item.kind} size={42} />
+              </div>
+            }
+          >
+            <Show
+              when={props.item.kind === "image"}
+              fallback={
+                props.item.kind === "video" ? (
+                  <video
+                    src={props.src}
+                    controls
+                    autoplay
+                    style={{ "max-width": "100%", "max-height": "68vh", "border-radius": "10px" }}
+                  />
+                ) : (
+                  <audio src={props.src} controls autoplay style={{ width: "min(70vw, 460px)" }} />
+                )
+              }
+            >
+              <img
+                src={props.src}
+                alt={props.item.name}
+                style={{ "max-width": "100%", "max-height": "68vh", "object-fit": "contain", display: "block", "border-radius": "10px" }}
+              />
+            </Show>
+          </Show>
         }
       >
-        <img
-          src={props.src}
-          alt={props.item.name}
-          style={{ "max-width": "100%", "max-height": "68vh", "object-fit": "contain", display: "block", "border-radius": "10px" }}
+        <Annotator
+          src={props.src!}
+          kind={props.item.kind === "video" ? "video" : "image"}
+          name={props.item.name}
+          onCopy={props.onSend ? (file, text) => props.onSend!(text, file) : undefined}
         />
       </Show>
-    </Show>
+      <Show when={annotatable()}>
+        <button
+          type="button"
+          onClick={() => setAnnotating(!annotating())}
+          style={{
+            background: "transparent",
+            color: "inherit",
+            border: "1px solid rgba(255,255,255,0.2)",
+            "border-radius": "8px",
+            padding: "6px 12px",
+            "font-size": "12px",
+            cursor: "pointer",
+          }}
+        >
+          {annotating() ? "Done annotating" : "Annotate"}
+        </button>
+      </Show>
+    </div>
   );
 }
 
@@ -531,7 +668,9 @@ function Lightbox(props: {
   onClose: () => void;
   onReveal: (item: Attachment) => void;
   onOpen: (item: Attachment) => void;
-  onJump: (messageID: string) => void;
+  onJump: (item: Attachment) => void;
+  /** Where an annotated copy goes: into this session, with the comments as the message. */
+  onSend?: (text: string, file: File | null) => void;
 }) {
   const [index, setIndex] = createSignal(props.index);
   const current = createMemo(() => props.items[index()] ?? props.items[0]);
@@ -566,28 +705,64 @@ function Lightbox(props: {
     return !!item && !item.path && !remote();
   };
 
+  /**
+   * A native click listener on the button itself. Solid's JSX handlers are
+   * delegated at the document, and inside an app dialog that delegation has been
+   * observed to never run, so every control here binds its own listener.
+   */
+  const press = (label: string, run: () => void) => (el: HTMLButtonElement) => {
+    el.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      console.info("[media] lightbox button", label);
+      run();
+    });
+  };
+
   return (
-    <div style={lightboxBackdrop} onClick={props.onClose}>
-      <div style={lightboxPanel} onClick={(event) => event.stopPropagation()}>
+    <div
+      style={lightboxBackdrop}
+      ref={(el) => {
+        el.addEventListener("click", (event) => {
+          console.info("[media] lightbox backdrop click");
+          if (event.target === el) props.onClose();
+        });
+      }}
+    >
+      <div
+        style={lightboxPanel}
+        ref={(el) => {
+          // Capture phase, so the log says whether an event reached the DOM at
+          // all, whatever a dialog host does further up.
+          el.addEventListener(
+            "click",
+            (event) => {
+              const target = event.target as HTMLElement | null;
+              console.info("[media] lightbox panel click", target?.tagName, (target?.textContent ?? "").slice(0, 30));
+            },
+            true,
+          );
+        }}
+      >
         <div style={lightboxTop}>
-          <button type="button" onClick={() => go(-1)} aria-label="Previous" style={navButton}>
+          <button type="button" ref={press("previous", () => go(-1))} aria-label="Previous" style={navButton}>
             ‹
           </button>
           <span style={{ ...muted, color: "rgba(255,255,255,0.75)" }}>
             {index() + 1} / {count()}
           </span>
-          <button type="button" onClick={() => go(1)} aria-label="Next" style={navButton}>
+          <button type="button" ref={press("next", () => go(1))} aria-label="Next" style={navButton}>
             ›
           </button>
           <span style={{ flex: "1" }} />
-          <button type="button" onClick={props.onClose} aria-label="Close" style={navButton}>
+          <button type="button" ref={press("close", props.onClose)} aria-label="Close" style={navButton}>
             ✕
           </button>
         </div>
 
         <div style={lightboxStage}>
           <Show when={current()} keyed fallback={<p style={{ ...muted, color: "#fff" }}>No media.</p>}>
-            {(item) => <LightboxMedia item={item} src={sourceOf(item, props.serverUrl)} />}
+            {(item) => <LightboxMedia item={item} src={sourceOf(item, props.serverUrl)} onSend={props.onSend} />}
           </Show>
         </div>
 
@@ -604,23 +779,24 @@ function Lightbox(props: {
               </div>
               <div style={lightboxActions}>
                 <Show when={item().path}>
-                  <button type="button" style={{ ...lightboxButton, ...lightboxPrimary }} onClick={() => props.onReveal(item())}>
+                  <button
+                    type="button"
+                    ref={press("reveal", () => props.onReveal(item()))}
+                    style={{ ...lightboxButton, ...lightboxPrimary }}
+                  >
                     Reveal in Finder
                   </button>
                 </Show>
                 <Show when={remote()}>
-                  <button type="button" style={lightboxButton} onClick={() => props.onOpen(item())}>
+                  <button type="button" ref={press("open", () => props.onOpen(item()))} style={lightboxButton}>
                     Open
                   </button>
                 </Show>
                 <Show when={item().messageID}>
                   <button
                     type="button"
+                    ref={press("jump", () => props.onJump(item()))}
                     style={{ ...lightboxButton, ...(inline() ? lightboxPrimary : {}) }}
-                    onClick={() => {
-                      const messageID = item().messageID;
-                      if (messageID) props.onJump(messageID);
-                    }}
                   >
                     Jump to chat
                   </button>
@@ -713,9 +889,64 @@ export default Plugin.define({
 
     function Body(props: { session: () => MountedSession }) {
       const [tab, setTab] = createSignal<TabId>("media");
+      /** Tiles are tall; rows fit many more per screen, so each view pages differently. */
+      const [mediaView, setMediaView] = createSignal<"grid" | "list">("grid");
+      /**
+       * This session's media, or every session's on this server. The wide scan
+       * reads the newest page of each session rather than the whole transcript:
+       * old messages cost more than they are worth.
+       */
+      const [scope, setScope] = createSignal<"session" | "all">("session");
       const [mediaPage, setMediaPage] = createSignal(1);
       const [fileLimit, setFileLimit] = createSignal(PAGE);
       const [linkLimit, setLinkLimit] = createSignal(PAGE);
+      /**
+       * Media keys whose file the workspace file model says is gone. History keeps
+       * the message, but pasted uploads and tool output are written to temp
+       * directories that get cleaned, so a tile can outlive what it points at.
+       */
+      const [gone, setGone] = createSignal<ReadonlySet<string>>(new Set<string>());
+
+      /** The app version, when the host reports one. */
+      const appVersion = (): string => {
+        try {
+          return ctx.app?.version ?? "";
+        } catch {
+          return "";
+        }
+      };
+
+      /** `__MEDIA_BUILD__` is an ISO stamp from Vite; show it short and local. */
+      const buildStamp = (): string => {
+        const at = new Date(__MEDIA_BUILD__);
+        if (Number.isNaN(at.getTime())) return __MEDIA_BUILD__;
+        return at.toLocaleString(undefined, {
+          month: "short",
+          day: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        });
+      };
+
+      // Visible in the app's renderer.log. Reveal runs in the main process, so the
+      // only way to see what the panel asked for is to write it down here.
+      try {
+        console.info("[media] desktop bridge", Boolean(ctx.desktop), ctx.app?.platform, ctx.desktop?.os);
+      } catch {
+        console.info("[media] desktop bridge unknown");
+      }
+
+      /** Newest first, one tile per file, across the sessions the wide scan has read. */
+      const [allMedia, setAllMedia] = createSignal<readonly Attachment[]>([]);
+      const [allStatus, setAllStatus] = createSignal<{
+        scanning: boolean;
+        scanned: number;
+        total: number;
+        error?: string;
+      }>({ scanning: false, scanned: 0, total: 0 });
+      /** How many of the newest sessions the wide scan reads; "Scan older" grows it. */
+      const [allSessions, setAllSessions] = createSignal(ALL_SESSIONS);
 
       // The app's synced session carries `time.updated`: the cheap last-modified
       // stamp. Reading it here makes the resource re-run when the session changes,
@@ -759,21 +990,173 @@ export default Plugin.define({
             setFileLimit(PAGE);
             setLinkLimit(PAGE);
             setTab("media");
+            setGone(new Set<string>());
           },
           { defer: true },
         ),
       );
 
-      const media = createMemo(() => data()?.media ?? []);
+      /**
+       * Whether a path is still on disk. The host checks by listing its directory,
+       * on the session's own server, so it works for workspace files and temp
+       * uploads alike. Undefined when the file model is not the routed session's:
+       * the panel then keeps the item rather than guessing it away.
+       */
+      const fileExists = async (path: string): Promise<boolean | undefined> => {
+        const screen = ctx.screen.current();
+        const current = ctx.sessions.current();
+        const session = props.session();
+        if (!screen || !current || current.id !== session.id || current.server.id !== session.server.id) {
+          return undefined;
+        }
+        try {
+          return await screen.file.exists(path);
+        } catch {
+          return undefined;
+        }
+      };
+
+      let checkRun = 0;
+
+      /** Re-checks every collected path once the messages load, and hides the ones that are gone. */
+      const pruneMissing = async (items: readonly Attachment[]) => {
+        const paths = [...new Set(items.map((item) => item.path).filter((path): path is string => !!path))];
+        if (!paths.length) return;
+        const mine = ++checkRun;
+        const checks = await Promise.all(
+          paths.map(async (path) => [path, await fileExists(path)] as const),
+        );
+        if (mine !== checkRun) return;
+        // Nothing could be checked: leave the grid as it was.
+        if (!checks.some(([, present]) => present !== undefined)) return;
+        const missing = new Set(checks.filter(([, present]) => present === false).map(([path]) => path));
+        setGone(new Set(items.filter((item) => item.path && missing.has(item.path)).map((item) => item.key)));
+      };
+
+      createEffect(
+        on(
+          () => [data(), ctx.screen.current(), ctx.sessions.current()] as const,
+          ([collected]) => {
+            if (collected) void pruneMissing(collected.media);
+          },
+        ),
+      );
+
+      const collected = createMemo(() => data()?.media ?? []);
+      const sessionMedia = createMemo(() => {
+        const lost = gone();
+        return lost.size ? collected().filter((item) => !lost.has(item.key)) : collected();
+      });
+      const media = createMemo(() => (scope() === "all" ? allMedia() : sessionMedia()));
       const files = createMemo(() => data()?.files ?? []);
       const links = createMemo(() => data()?.links ?? []);
-      const mediaPages = createMemo(() => Math.max(1, Math.ceil(media().length / MEDIA_PAGE)));
+      const mediaStep = () => (mediaView() === "list" ? MEDIA_LIST_PAGE : MEDIA_PAGE);
+      const mediaPages = createMemo(() => Math.max(1, Math.ceil(media().length / mediaStep())));
       const mediaShown = createMemo(() => {
         const page = Math.min(mediaPage(), mediaPages());
-        return media().slice((page - 1) * MEDIA_PAGE, page * MEDIA_PAGE);
+        const step = mediaStep();
+        return media().slice((page - 1) * step, page * step);
       });
       const filesShown = createMemo(() => files().slice(0, fileLimit()));
       const linksShown = createMemo(() => links().slice(0, linkLimit()));
+
+      /** Newest first, one tile per file: the same file named twice is still one file. */
+      const mergeMedia = (items: readonly Attachment[]): Attachment[] => {
+        const seen = new Set<string>();
+        const sorted = [...items].sort((left, right) => right.createdAt - left.createdAt);
+        const merged: Attachment[] = [];
+        for (const item of sorted) {
+          if (seen.has(item.key)) continue;
+          seen.add(item.key);
+          merged.push(item);
+        }
+        return merged;
+      };
+
+      let allRun = 0;
+      let allController: AbortController | undefined;
+      onCleanup(() => allController?.abort());
+
+      /**
+       * Reads the newest sessions on this server and merges what they carry. One
+       * page of each, in small batches, publishing as it goes: the grid fills in
+       * rather than waiting on the slowest session.
+       */
+      const scanAll = async (force: boolean) => {
+        const session = props.session();
+        allController?.abort();
+        const controller = new AbortController();
+        allController = controller;
+        const mine = ++allRun;
+        setAllStatus({ scanning: true, scanned: 0, total: 0 });
+        try {
+          const response = await session.server.client.session.list(
+            { limit: allSessions(), order: "desc" },
+            { signal: controller.signal },
+          );
+          const sessions = Array.isArray(response.data) ? response.data : [];
+          const found: Attachment[] = [];
+          let scanned = 0;
+          const publish = (scanning: boolean) => {
+            if (mine !== allRun) return;
+            setAllMedia(mergeMedia(found));
+            setAllStatus({ scanning, scanned, total: sessions.length });
+          };
+          publish(true);
+          for (let index = 0; index < sessions.length; index += ALL_BATCH) {
+            const batch = sessions.slice(index, index + ALL_BATCH);
+            const results = await Promise.all(
+              batch.map(async (entry) => {
+                const collected = await loadMessages(session.server.client, entry.id, {
+                  cacheKey: session.server.id + "\n" + entry.id,
+                  updated: entry.time?.updated,
+                  signal: controller.signal,
+                  force,
+                  pages: 1,
+                });
+                return collected.media.map((item) => ({ ...item, sessionID: entry.id }));
+              }),
+            );
+            if (mine !== allRun) return;
+            for (const result of results) found.push(...result);
+            scanned += batch.length;
+            publish(true);
+          }
+          publish(false);
+        } catch (error: unknown) {
+          if (controller.signal.aborted || mine !== allRun) return;
+          console.error("[media] scan failed", errorText(error));
+          setAllStatus((current) => ({ ...current, scanning: false, error: errorText(error) }));
+          fail("Couldn't scan sessions", errorText(error), error);
+        }
+      };
+
+      createEffect(
+        on(
+          scope,
+          (value) => {
+            setMediaPage(1);
+            if (value === "all") void scanAll(false);
+          },
+          { defer: true },
+        ),
+      );
+
+      // Switching sessions stops a scan for the old one; another server's media
+      // never lands in this session's panel.
+      createEffect(
+        on(
+          () => props.session().key,
+          () => {
+            allController?.abort();
+            allRun += 1;
+            setAllMedia([]);
+            setAllSessions(ALL_SESSIONS);
+            if (scope() === "all") void scanAll(false);
+          },
+          { defer: true },
+        ),
+      );
 
       // A shrinking media list can leave the page past the end.
       createEffect(() => {
@@ -781,33 +1164,108 @@ export default Plugin.define({
         if (mediaPage() > pages) setMediaPage(pages);
       });
 
-      const fail = (description: string) => {
-        ctx.toast.show({ title: "Can't open this attachment", description, variant: "error" });
+      /**
+       * A failure the user can read and keep: a toast that says what happened,
+       * with the full report one click away (and copyable), so nothing fails
+       * silently. Every error also goes to the renderer log.
+       */
+      const report = (title: string, detail: string) => {
+        console.error("[media]", title, detail);
+        ctx.dialogs.open((dialog) => (
+          <ctx.ui.Dialog
+            title={title}
+            size="normal"
+            footer={
+              <>
+                <ctx.ui.Button
+                  onClick={() => {
+                    void ctx.system.copy(detail);
+                    dialog.close();
+                  }}
+                >
+                  Copy
+                </ctx.ui.Button>
+                <ctx.ui.Button variant="contrast" onClick={() => dialog.close()}>
+                  Close
+                </ctx.ui.Button>
+              </>
+            }
+          >
+            <pre style={reportText}>{detail}</pre>
+          </ctx.ui.Dialog>
+        ));
       };
 
-      const revealItem = (item: Attachment) => {
+      const fail = (title: string, description: string, error?: unknown) => {
+        const detail = [description, error ? errorText(error) : ""].filter(Boolean).join("\n");
+        console.error("[media]", title, detail);
+        ctx.toast.show({
+          title,
+          description,
+          variant: "error",
+          actions: [
+            { label: "Details", run: () => report(title, detail) },
+            { label: "Copy", run: () => void ctx.system.copy(detail) },
+          ],
+        });
+      };
+
+      /** Drops a tile whose file is gone, without waiting for the next check. */
+      const forget = (item: Attachment) => {
+        setGone((current) => {
+          if (current.has(item.key)) return current;
+          const next = new Set(current);
+          next.add(item.key);
+          return next;
+        });
+      };
+
+      /**
+       * Reveals a path in Finder, after checking it is still there: a pruned item
+       * is dropped and says why, instead of handing Finder a path it can only
+       * ignore. Resolves false when nothing was revealed, so a lightbox can close
+       * and let the toast show above the grid rather than behind its backdrop.
+       */
+      const revealItem = async (item: Attachment, origin: "lightbox" | "panel" = "panel"): Promise<boolean> => {
+        console.info("[media] reveal click", origin, item.key, item.path ?? "(no path)");
         if (!item.path) {
-          fail("The message didn't carry a file path.");
-          return;
+          fail("Can't reveal this file", "The message didn't carry a file path.");
+          return false;
         }
         const desktop = ctx.desktop;
         if (!desktop) {
-          fail("This build has no Finder reveal.");
-          return;
+          fail("Can't reveal this file", "This build has no Finder reveal (no desktop bridge).");
+          return false;
         }
-        void desktop
-          .reveal(item.path)
-          .then((shown) => {
-            if (!shown) fail("Finder couldn't reveal " + item.path);
-          })
-          .catch((error: unknown) => fail(errorText(error)));
+        const path = item.path;
+        // The host's reveal is `exists()` then `showItemInFolder`, all in the main
+        // process. Ask it to reveal first; only explain a failure afterwards, so an
+        // unhelpful file model can never stop a reveal that would have worked.
+        console.info("[media] reveal", path, "desktop:", Boolean(desktop));
+        try {
+          const shown = await desktop.reveal(path);
+          console.info("[media] reveal result", shown, path);
+          if (shown) return true;
+          if ((await fileExists(path)) === false) {
+            forget(item);
+            fail("That file is gone", "It is no longer at " + path);
+            return false;
+          }
+          fail("Finder couldn't reveal it", path);
+          return false;
+        } catch (error: unknown) {
+          console.error("[media] reveal failed", path, errorText(error));
+          fail("Can't reveal this file", errorText(error), error);
+          return false;
+        }
       };
 
-      const jumpToMessage = (messageID: string | undefined) => {
-        if (!messageID) return;
-        const session = props.session();
-        ctx.tabs.open({ server: session.server.id, id: session.id }, { focus: true });
-        void revealMessage(session.id, messageID);
+      const jumpToMessage = (item: Attachment) => {
+        if (!item.messageID) return;
+        // "All media" mixes sessions: go back to the one the item came from.
+        const sessionID = item.sessionID ?? props.session().id;
+        ctx.tabs.open({ server: props.session().server.id, id: sessionID }, { focus: true });
+        void revealMessage(sessionID, item.messageID);
       };
 
       const openRemote = (item: Attachment, serverUrl: string) => {
@@ -817,7 +1275,7 @@ export default Plugin.define({
 
       const openAttachment = (item: Attachment) => {
         if (item.path) {
-          revealItem(item);
+          void revealItem(item);
           return;
         }
         const target = remoteTarget(item, props.session().server.url);
@@ -826,19 +1284,38 @@ export default Plugin.define({
           return;
         }
         if (item.messageID) {
-          jumpToMessage(item.messageID);
+          jumpToMessage(item);
           return;
         }
-        fail("It is inline in the message and has no file path to open.");
+        fail("Can't open this attachment", "It is inline in the message and has no file path to open.");
       };
 
       /** Inline bytes with nowhere on disk are a chat item: jump there. Everything else previews. */
       const openMedia = (item: Attachment) => {
         if (!item.path && !remoteTarget(item, props.session().server.url) && item.messageID) {
-          jumpToMessage(item.messageID);
+          jumpToMessage(item);
           return;
         }
         openLightbox(item);
+      };
+
+      /** Annotations go straight into this session: the comments as text, the marked picture as an inline file. */
+      const sendAnnotations = async (text: string, file: File | null) => {
+        const session = props.session();
+        const files = file
+          ? [
+              {
+                uri: `data:${file.type || "image/png"};base64,${await inlineBase64(file)}`,
+                source: { type: "inline" as const },
+                name: file.name,
+              },
+            ]
+          : undefined;
+        await session.server.client.session.prompt({
+          sessionID: session.id,
+          text,
+          ...(files ? { files } : {}),
+        });
       };
 
       const openLightbox = (item: Attachment) => {
@@ -851,12 +1328,17 @@ export default Plugin.define({
             items={items}
             index={start}
             serverUrl={serverUrl}
+            onSend={(text, file) => void sendAnnotations(text, file)}
             onClose={() => dialog.close()}
-            onReveal={(picked) => revealItem(picked)}
+            onReveal={(picked) => {
+              void revealItem(picked, "lightbox").then((shown) => {
+                if (!shown) dialog.close();
+              });
+            }}
             onOpen={(picked) => openRemote(picked, serverUrl)}
-            onJump={(messageID) => {
+            onJump={(picked) => {
               dialog.close();
-              jumpToMessage(messageID);
+              jumpToMessage(picked);
             }}
           />
         ));
@@ -889,11 +1371,40 @@ export default Plugin.define({
               )}
             </For>
             <span style={{ flex: "1" }} />
+            <Show when={tab() === "media"}>
+              <button
+                type="button"
+                aria-pressed={mediaView() === "grid"}
+                onClick={() => setMediaView("grid")}
+                title="Grid view"
+                aria-label="Grid view"
+                style={{ ...iconButton, ...(mediaView() === "grid" ? tabActive : {}) }}
+              >
+                ▦
+              </button>
+              <button
+                type="button"
+                aria-pressed={mediaView() === "list"}
+                onClick={() => setMediaView("list")}
+                title="List view"
+                aria-label="List view"
+                style={{ ...iconButton, ...(mediaView() === "list" ? tabActive : {}) }}
+              >
+                ☰
+              </button>
+            </Show>
             <button
               type="button"
               onClick={() => {
+                if (scope() === "all") {
+                  void scanAll(true);
+                  return;
+                }
                 forceNext = true;
                 void refetch();
+                // A refresh also asks about the disk: the messages may be unchanged
+                // since a file behind them was deleted, which only this can notice.
+                void pruneMissing(collected());
               }}
               title="Refresh"
               aria-label="Refresh"
@@ -903,6 +1414,35 @@ export default Plugin.define({
             </button>
           </div>
 
+          <Show when={tab() === "media"}>
+            <div style={{ display: "flex", "align-items": "center", gap: "4px", padding: "0 10px 8px" }}>
+              <button
+                type="button"
+                aria-pressed={scope() === "session"}
+                onClick={() => setScope("session")}
+                style={{ ...tabButton, ...(scope() === "session" ? tabActive : {}) }}
+              >
+                This session
+              </button>
+              <button
+                type="button"
+                aria-pressed={scope() === "all"}
+                onClick={() => setScope("all")}
+                style={{ ...tabButton, ...(scope() === "all" ? tabActive : {}) }}
+              >
+                All media
+              </button>
+              <span style={{ flex: "1" }} />
+              <Show when={scope() === "all" && allStatus().total > 0}>
+                <span style={{ ...muted, "font-size": "11px", "white-space": "nowrap" }}>
+                  {allStatus().scanning
+                    ? `Scanning ${allStatus().scanned} / ${allStatus().total} sessions…`
+                    : `${allStatus().total} sessions`}
+                </span>
+              </Show>
+            </div>
+          </Show>
+
           <div style={{ flex: "1", "min-height": "0", "overflow-y": "auto", padding: "10px" }}>
             <Show when={data.loading}>
               <p style={loadingStyle}>Loading…</p>
@@ -911,20 +1451,50 @@ export default Plugin.define({
               <p style={errorStyle}>{errorText(data.error)}</p>
             </Show>
 
-            <Show when={!data.loading && !data.error}>
-              <Show when={tab() === "media"}>
-                <Show when={media().length > 0} fallback={<Empty text="No images, videos, or audio yet." />}>
-                  <div style={{ display: "grid", "grid-template-columns": "repeat(3, minmax(0, 1fr))", gap: "6px" }}>
-                    <For each={mediaShown()}>
-                      {(item) => (
-                        <MediaTile
-                          item={item}
-                          src={sourceOf(item, props.session().server.url)}
-                          onOpen={() => openMedia(item)}
-                        />
-                      )}
-                    </For>
-                  </div>
+            <Show when={tab() === "media"}>
+              <Show when={scope() === "all" || (!data.loading && !data.error)}>
+                <Show
+                  when={media().length > 0}
+                  fallback={
+                    <Empty
+                      text={
+                        scope() === "all"
+                          ? allStatus().scanning
+                            ? "Scanning sessions…"
+                            : "No media in the scanned sessions."
+                          : "No images, videos, or audio yet."
+                      }
+                    />
+                  }
+                >
+                  <Show
+                    when={mediaView() === "grid"}
+                    fallback={
+                      <div style={{ display: "grid", gap: "2px" }}>
+                        <For each={mediaShown()}>
+                          {(item) => (
+                            <MediaRow
+                              item={item}
+                              src={sourceOf(item, props.session().server.url)}
+                              onOpen={() => openMedia(item)}
+                            />
+                          )}
+                        </For>
+                      </div>
+                    }
+                  >
+                    <div style={{ display: "grid", "grid-template-columns": "repeat(3, minmax(0, 1fr))", gap: "6px" }}>
+                      <For each={mediaShown()}>
+                        {(item) => (
+                          <MediaTile
+                            item={item}
+                            src={sourceOf(item, props.session().server.url)}
+                            onOpen={() => openMedia(item)}
+                          />
+                        )}
+                      </For>
+                    </div>
+                  </Show>
                   <MediaPager
                     page={Math.min(mediaPage(), mediaPages())}
                     pages={mediaPages()}
@@ -932,8 +1502,28 @@ export default Plugin.define({
                     onPrev={() => setMediaPage(Math.max(1, mediaPage() - 1))}
                     onNext={() => setMediaPage(Math.min(mediaPages(), mediaPage() + 1))}
                   />
+                  <Show when={scope() === "all" && allStatus().error}>
+                    <p style={errorStyle}>{allStatus().error}</p>
+                  </Show>
+                  <Show when={scope() === "all" && !allStatus().scanning && allStatus().total >= allSessions()}>
+                    <div style={{ display: "flex", "justify-content": "center", padding: "6px 0 2px" }}>
+                      <button
+                        type="button"
+                        style={moreButton}
+                        onClick={() => {
+                          setAllSessions(allSessions() + ALL_SESSIONS);
+                          void scanAll(false);
+                        }}
+                      >
+                        Scan older sessions
+                      </button>
+                    </div>
+                  </Show>
                 </Show>
               </Show>
+            </Show>
+
+            <Show when={!data.loading && !data.error}>
 
               <Show when={tab() === "files"}>
                 <Show when={files().length > 0} fallback={<Empty text="No files yet." />}>
@@ -966,6 +1556,16 @@ export default Plugin.define({
               <p style={{ ...muted, margin: "10px 6px 0", "font-size": "11.5px" }}>Older messages weren't read.</p>
             </Show>
           </div>
+
+          <div style={footerRow} title={`build ${__MEDIA_BUILD__}`}>
+            <span style={{ "min-width": "0", ...ellipsis }}>media panel</span>
+            <span style={{ flex: "1" }} />
+            <Show when={appVersion()}>
+              {(version) => <span>app {version()}</span>}
+            </Show>
+            <span>·</span>
+            <span style={{ "white-space": "nowrap" }}>build {buildStamp()}</span>
+          </div>
         </div>
       );
     }
@@ -982,7 +1582,7 @@ export default Plugin.define({
     ctx.add(Panel, {
       id: TAB,
       region: "side",
-      width: 340,
+      width: 400,
       mobile: {
         get title() {
           return ctx.t("title");
@@ -995,18 +1595,37 @@ export default Plugin.define({
       render: (input) => <Body session={() => input.session} />,
     });
 
-    ctx.add(MenuItem, {
-      menu: "session.panel",
-      id: "open",
+    const openPanel = () => {
+      const current = ctx.sessions.current();
+      if (!current) return;
+      ctx.layout.open(ctx.id + ":" + TAB, current, { tab: "select" });
+    };
+    const panelOpened = () => {
+      const current = ctx.sessions.current();
+      return !!current && ctx.layout.state(`${ctx.id}:${TAB}`, current) !== "closed";
+    };
+
+    ctx.add(LauncherTiles, (): LauncherTile => ({
+      id: TAB,
       title: ctx.t("title"),
       description: ctx.t("description"),
       icon: "photo",
       order: 125,
-      run: () => {
-        const current = ctx.sessions.current();
-        if (!current) return;
-        ctx.layout.open(ctx.id + ":" + TAB, current, { tab: "select" });
-      },
+      opened: panelOpened(),
+      run: openPanel,
+    }));
+
+    ctx.add(MenuItem, (): MenuItem | undefined => {
+      if (ctx.list(LauncherOwner).some((owner) => owner.ownsNewTab)) return undefined;
+      return {
+        menu: "session.panel",
+        id: "open",
+        title: ctx.t("title"),
+        description: ctx.t("description"),
+        icon: "photo",
+        order: 125,
+        run: openPanel,
+      };
     });
   },
 });

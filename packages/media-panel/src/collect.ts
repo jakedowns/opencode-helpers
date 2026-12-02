@@ -36,6 +36,14 @@ export interface Attachment {
   readonly src?: string;
   /** The message this came from, so an inline item can jump back to it. */
   readonly messageID?: string;
+  /**
+   * Named by an absolute path in a message, not carried as an attachment: a
+   * render's output in a shell listing, a `tabs.open` argument. The file is only
+   * listed while it still exists on disk.
+   */
+  readonly mentioned?: boolean;
+  /** The session this came from, when the panel is reading more than one. */
+  readonly sessionID?: string;
   readonly createdAt: number;
 }
 
@@ -78,6 +86,24 @@ type Obj = Record<string, unknown>;
 
 const MEDIA_REF = /^media:[0-9a-f]{64}$/;
 const URL_PATTERN = /\bhttps?:\/\/[^\s<>"'\`]+/gi;
+/**
+ * Video and audio paths named in a message: a tool that writes an mp4 returns
+ * text naming it, not a file part, so the panel only sees them by path. Images
+ * are left out on purpose: tools already return those as parts, and a frame
+ * sequence would flood the grid. The character class keeps quotes, brackets and
+ * shell punctuation out, so prose about a `clip.mp4` stays prose.
+ */
+const MENTIONED_PATH =
+  /(?<![:/\w])(?:file:\/\/)?(?:\/[^\s"'\`()<>\[\]{}|,;*?]+|[A-Za-z]:\\[^\s"'\`()<>\[\]{}|,;*?]+)\.(?:mp4|mov|m4v|webm|mkv|avi|mp3|wav|m4a|aac|ogg|flac|opus)(?![A-Za-z0-9])/gi;
+/**
+ * A path held in a string: JSON arguments and printed code keep their spaces, so
+ * `/Users/…/JUNK DRAWER/…mp4` survives where the token scan above would stop at
+ * the space. The closing quote may be escaped, as it is inside JSON.
+ */
+const QUOTED_PATH =
+  /["']((?:file:\/\/)?(?:\/|[A-Za-z]:[\\/])[^"'\r\n]+?\.(?:mp4|mov|m4v|webm|mkv|avi|mp3|wav|m4a|aac|ogg|flac|opus))\\?["']/gi;
+/** A listing can name hundreds of renders; the newest are the ones worth a tile. */
+const MENTIONED_LIMIT = 60;
 
 const MIME_BY_EXT: Record<string, string> = {
   png: "image/png",
@@ -346,6 +372,38 @@ function addAttachment(raw: unknown, at: number, messageID: string | undefined, 
   });
 }
 
+/** One path found in prose: only a video or audio file, and only an absolute one. */
+function addMentioned(raw: string, at: number, messageID: string | undefined, out: Attachment[]): void {
+  const path = pathOf(raw);
+  if (!path) return;
+  const name = tail(path);
+  const mime = MIME_BY_EXT[extension(name)] ?? "";
+  const kind = kindOf(mime, name);
+  if (kind !== "video" && kind !== "audio") return;
+  const url = pathToFileUrl(path);
+  out.push({
+    key: "path:" + path,
+    kind,
+    name,
+    mime,
+    path,
+    ...(url ? { url, src: url } : {}),
+    ...(messageID ? { messageID } : {}),
+    createdAt: at,
+    mentioned: true,
+  });
+}
+
+/** The paths a message names, for media that never arrived as an attachment. */
+function harvestMentions(value: string | undefined, at: number, messageID: string | undefined, out: Attachment[]): void {
+  if (!value || value.length < 12) return;
+  for (const match of value.matchAll(MENTIONED_PATH)) addMentioned(match[0], at, messageID, out);
+  for (const match of value.matchAll(QUOTED_PATH)) {
+    const quoted = match[1];
+    if (quoted) addMentioned(quoted.trim(), at, messageID, out);
+  }
+}
+
 function occurrences(value: string, character: string): number {
   let count = 0;
   for (const current of value) if (current === character) count += 1;
@@ -411,7 +469,10 @@ function collectPart(raw: unknown, fallbackAt: number, messageID: string | undef
 
   if (type === "text" || (!type && str(part.text))) {
     const text = str(part.text);
-    if (text) linksFromText(text, at, messageID, links);
+    if (text) {
+      linksFromText(text, at, messageID, links);
+      harvestMentions(text, at, messageID, out);
+    }
     return;
   }
 
@@ -428,12 +489,24 @@ function collectPart(raw: unknown, fallbackAt: number, messageID: string | undef
 
   if (type === "tool") {
     const state = obj(part.state);
+    // The call's arguments name the file a tool worked on ("open this render"),
+    // often the only place an output path appears.
+    if (state?.input !== undefined) {
+      try {
+        harvestMentions(JSON.stringify(state.input), at, messageID, out);
+      } catch {
+        // A shape JSON cannot express just skips the harvest.
+      }
+    }
     for (const content of arr(state?.content)) {
       const item = obj(content);
       const itemType = str(item?.type);
       if (itemType === "text") {
         const text = str(item?.text);
-        if (text) linksFromText(text, at, messageID, links);
+        if (text) {
+          linksFromText(text, at, messageID, links);
+          harvestMentions(text, at, messageID, out);
+        }
       } else if (itemType === "file") {
         addAttachment(item, at, messageID, out);
       } else {
@@ -445,7 +518,10 @@ function collectPart(raw: unknown, fallbackAt: number, messageID: string | undef
 
   // Unknown part: take whatever looks like a text, an attachment or a nested part.
   const text = str(part.text);
-  if (text) linksFromText(text, at, messageID, links);
+  if (text) {
+    linksFromText(text, at, messageID, links);
+    harvestMentions(text, at, messageID, out);
+  }
   if (part.data !== undefined || part.uri !== undefined || part.url !== undefined || part.mime !== undefined) {
     addAttachment(part, at, messageID, out);
   }
@@ -459,7 +535,10 @@ function collectMessage(raw: unknown, out: Attachment[], links: LinkItem[]): voi
   const messageID = str(message.id);
   const at = timeOf(obj(message.time)?.created, message.created, message.at);
   const text = str(message.text);
-  if (text) linksFromText(text, at, messageID, links);
+  if (text) {
+    linksFromText(text, at, messageID, links);
+    harvestMentions(text, at, messageID, out);
+  }
 
   for (const file of arr(message.files)) addAttachment(file, at, messageID, out);
 
@@ -482,17 +561,35 @@ function dedupe<T extends { readonly key: string; readonly createdAt: number }>(
   return result;
 }
 
+/**
+ * The collected lists, with the two rules the harvest needs: a real attachment
+ * always beats a path a message merely named, and only the newest mentions are
+ * kept so a directory listing cannot flood the grid.
+ */
+function finish(attachments: readonly Attachment[], links: readonly LinkItem[], messages: number, truncated: boolean): Collected {
+  const attached = new Set(attachments.filter((item) => !item.mentioned && item.path).map((item) => item.path));
+  const kept = attachments.filter((item) => !(item.mentioned && item.path && attached.has(item.path)));
+  const media = dedupe(kept.filter((item) => item.kind !== "file"));
+  const mentioned = new Set(
+    media
+      .filter((item) => item.mentioned)
+      .slice(MENTIONED_LIMIT)
+      .map((item) => item.key),
+  );
+  return {
+    media: mentioned.size ? media.filter((item) => !mentioned.has(item.key)) : media,
+    files: dedupe(kept.filter((item) => item.kind === "file")),
+    links: dedupe(links),
+    messages,
+    truncated,
+  };
+}
+
 export function collect(messages: readonly unknown[]): Collected {
   const attachments: Attachment[] = [];
   const links: LinkItem[] = [];
   for (const message of messages) collectMessage(message, attachments, links);
-  return {
-    media: dedupe(attachments.filter((item) => item.kind !== "file")),
-    files: dedupe(attachments.filter((item) => item.kind === "file")),
-    links: dedupe(links),
-    messages: messages.length,
-    truncated: false,
-  };
+  return finish(attachments, links, messages.length, false);
 }
 
 /* ---------- cache and incremental scans ---------- */
@@ -528,6 +625,12 @@ export interface LoadOptions {
   readonly force?: boolean;
   /** Messages per idle tick while parsing. Defaults to 100. */
   readonly chunk?: number;
+  /**
+   * How many pages of 200 messages to read. Defaults to 10 (the full walk); a
+   * scan across many sessions asks for fewer, where old messages cost more than
+   * they are worth.
+   */
+  readonly pages?: number;
 }
 
 function idOf(value: unknown): string | undefined {
@@ -575,13 +678,7 @@ export async function collectAsync(
     collectMessage(messages[index], attachments, links);
     if ((index + 1) % chunk === 0) await nextTick();
   }
-  return {
-    media: dedupe(attachments.filter((item) => item.kind !== "file")),
-    files: dedupe(attachments.filter((item) => item.kind === "file")),
-    links: dedupe(links),
-    messages: messages.length,
-    truncated: false,
-  };
+  return finish(attachments, links, messages.length, false);
 }
 
 function mergeItems<T extends { readonly key: string; readonly createdAt: number }>(older: readonly T[], newer: readonly T[]): T[] {
@@ -645,7 +742,7 @@ export async function loadMessages(client: MessageClient, sessionID: string, opt
   let cursor: string | undefined;
   let truncated = false;
   let reached = false;
-  const maxPages = 10;
+  const maxPages = Math.max(1, Math.min(10, options.pages ?? 10));
 
   for (let page = 0; page < maxPages; page += 1) {
     if (options.signal?.aborted) aborted();
