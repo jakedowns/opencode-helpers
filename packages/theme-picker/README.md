@@ -32,6 +32,17 @@ only records the choice — the running window repaints on reload.
 - the ⌘P command **Themes: open the grid**, **`/themes`**, default keybind **⌥⇧T**
 - a **2-column scrolling grid**; a click records the choice in
   `opencode-theme-id` and shows the apply-on-reload bar with a Reload button
+- a **Dark / Light toggle** at the top filters which variants the grid shows;
+  it starts on the app's current mode and is a view filter only, since
+  `ctx.appearance` has no setter
+- a **Custom section** above the built-ins lists saved themes; the list lives in
+  `localStorage` under `theme-picker:custom` and is re-registered with
+  `ctx.add(Theme, ...)` on startup, so a saved theme survives a reload and can
+  be re-opened in the editor
+- a **☆ on each card** stars a theme; the list lives in `localStorage` under
+  `theme-picker:favorites` and starred cards float to the top of their section
+  (favorites first, alphabetical inside each group). The TUI keeps its favorites
+  in the plugin store, so the two lists are separate
 - a **pencil on each card** opens an editor for that base theme: name field,
   17 color rows (`bg`, `panel`, `panelHigh`, `border`, `text`, `muted`, `link`,
   `heading`, `kw`, `str`, `fn`, `com`, `err`, `warn`, `ok`, `diffAdd`,
