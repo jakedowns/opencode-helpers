@@ -8,8 +8,10 @@ import {
   MenuItem,
   Panel,
   Plugin,
+  Registry,
   Store,
   usePlugin,
+  type IconName,
   type PanelTab,
 } from "@opencode/plugin/gui"
 
@@ -23,6 +25,26 @@ type Macro = typeof Macro.Type
 
 const Prefs = Schema.Struct({ macros: Schema.Array(Macro) })
 type Prefs = typeof Prefs.Type
+
+/**
+ * The Launcher panel's handoff: it reads these tiles and, while its owner row
+ * says it owns the New tab view, this package withdraws its own row below. The
+ * ids are fixed so neither package imports the other; without the Launcher the
+ * row registers as usual.
+ */
+type LauncherTile = {
+  readonly id: string
+  readonly title: string
+  readonly description?: string
+  readonly icon: IconName
+  readonly order: number
+  readonly opened: boolean
+  run(): void
+}
+const LauncherTiles = Registry.define<LauncherTile>("@jakedowns/opencode-launcher-panel.tiles")
+const LauncherOwner = Registry.define<{ readonly ownsNewTab: boolean }>(
+  "@jakedowns/opencode-launcher-panel.owner",
+)
 
 /** The one included example: /grill and "grill me". */
 const EXAMPLE: Macro = {
@@ -232,15 +254,32 @@ const setup: Plugin.Setup<typeof definition> = (ctx) => {
     run: open,
   }))
 
-  ctx.add(MenuItem, (): MenuItem => ({
-    menu: "session.panel",
+  const macrosOpened = () => {
+    const session = ctx.sessions.current()
+    return !!session && ctx.layout.state(`${ctx.id}:macros`, session) !== "closed"
+  }
+
+  ctx.add(LauncherTiles, (): LauncherTile => ({
     id: "macros",
     title: ctx.t("panel.title"),
     icon: "console",
     order: 150,
-    opened: !!ctx.sessions.current() && ctx.layout.state(`${ctx.id}:macros`, ctx.sessions.current()!) !== "closed",
+    opened: macrosOpened(),
     run: open,
   }))
+
+  ctx.add(MenuItem, (): MenuItem | undefined => {
+    if (ctx.list(LauncherOwner).some((owner) => owner.ownsNewTab)) return undefined
+    return {
+      menu: "session.panel",
+      id: "macros",
+      title: ctx.t("panel.title"),
+      icon: "console",
+      order: 150,
+      opened: macrosOpened(),
+      run: open,
+    }
+  })
 
   ctx.add(Panel, {
     id: "macros",
