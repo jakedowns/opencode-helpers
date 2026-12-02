@@ -21,7 +21,7 @@ import {
   onMount,
   Show,
 } from "solid-js";
-import { MenuItem, Panel, Plugin, type MountedSession, type PanelTab } from "@opencode/plugin/gui";
+import { MenuItem, Panel, Plugin, Registry, type IconName, type MountedSession, type PanelTab } from "@opencode/plugin/gui";
 import { Schema } from "effect";
 import {
   buildRows,
@@ -39,6 +39,26 @@ const TAB = "review";
 const PAGE = 50;
 const POLL_MS = 4_000;
 const ICON = "checklist" as const;
+
+/**
+ * The Launcher panel's handoff: it reads these tiles and, while its owner row
+ * says it owns the New tab view, this package withdraws its own row below. The
+ * ids are fixed so neither package imports the other; without the Launcher the
+ * row registers as usual.
+ */
+type LauncherTile = {
+  readonly id: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly icon: IconName;
+  readonly order: number;
+  readonly opened: boolean;
+  run(): void;
+};
+const LauncherTiles = Registry.define<LauncherTile>("@jakedowns/opencode-launcher-panel.tiles");
+const LauncherOwner = Registry.define<{ readonly ownsNewTab: boolean }>(
+  "@jakedowns/opencode-launcher-panel.owner",
+);
 
 const StateSchema = Schema.Struct({
   readAt: Schema.Record(Schema.String, Schema.Number),
@@ -501,18 +521,37 @@ export default Plugin.define({
       render: (input) => <Body session={() => input.session} />,
     });
 
-    ctx.add(MenuItem, {
-      menu: "session.panel",
-      id: "open",
+    const openPanel = () => {
+      const current = ctx.sessions.current();
+      if (!current) return;
+      ctx.layout.open(ctx.id + ":" + TAB, current, { tab: "select" });
+    };
+    const panelOpened = () => {
+      const current = ctx.sessions.current();
+      return !!current && ctx.layout.state(`${ctx.id}:${TAB}`, current) !== "closed";
+    };
+
+    ctx.add(LauncherTiles, (): LauncherTile => ({
+      id: TAB,
       title: ctx.t("title"),
       description: ctx.t("description"),
       icon: ICON,
       order: 135,
-      run: () => {
-        const current = ctx.sessions.current();
-        if (!current) return;
-        ctx.layout.open(ctx.id + ":" + TAB, current, { tab: "select" });
-      },
+      opened: panelOpened(),
+      run: openPanel,
+    }));
+
+    ctx.add(MenuItem, (): MenuItem | undefined => {
+      if (ctx.list(LauncherOwner).some((owner) => owner.ownsNewTab)) return undefined;
+      return {
+        menu: "session.panel",
+        id: "open",
+        title: ctx.t("title"),
+        description: ctx.t("description"),
+        icon: ICON,
+        order: 135,
+        run: openPanel,
+      };
     });
   },
 });
