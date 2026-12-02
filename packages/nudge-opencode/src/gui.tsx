@@ -5,10 +5,30 @@
  * audit log through its own RPC; no progress-tool imports.
  */
 
-import { MenuItem, Panel, Plugin } from "@opencode/plugin/gui";
-import type { MountedSession } from "@opencode/plugin/gui";
+import { MenuItem, Panel, Plugin, Registry } from "@opencode/plugin/gui";
+import type { IconName, MountedSession } from "@opencode/plugin/gui";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { NudgeRpc } from "./rpc.js";
+
+/**
+ * The Launcher panel's handoff: it reads these tiles and, while its owner row
+ * says it owns the New tab view, this package withdraws its own row below. The
+ * ids are fixed so neither package imports the other; without the Launcher the
+ * row registers as usual.
+ */
+type LauncherTile = {
+  readonly id: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly icon: IconName;
+  readonly order: number;
+  readonly opened: boolean;
+  run(): void;
+};
+const LauncherTiles = Registry.define<LauncherTile>("@jakedowns/opencode-launcher-panel.tiles");
+const LauncherOwner = Registry.define<{ readonly ownsNewTab: boolean }>(
+  "@jakedowns/opencode-launcher-panel.owner",
+);
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return Promise.race([
@@ -1001,19 +1021,38 @@ export default Plugin.define({
       ),
     });
 
-    ctx.add(MenuItem, {
-      menu: "session.panel",
-      id: "nudge-telemetry-launcher",
+    const openPanel = () => {
+      const current = ctx.sessions.current();
+      if (!current) return;
+      ctx.layout.open(`${ctx.id}:${NUDGE_PANEL_TAB_ID}`, current, { tab: "select" });
+    };
+    const panelOpened = () => {
+      const current = ctx.sessions.current();
+      return !!current && ctx.layout.state(`${ctx.id}:${NUDGE_PANEL_TAB_ID}`, current) !== "closed";
+    };
+
+    ctx.add(LauncherTiles, (): LauncherTile => ({
+      id: NUDGE_PANEL_TAB_ID,
       title: "Nudges",
       icon: "notifications",
       order: 140,
       description: "Nudge fires, gate decisions, and mute state",
-      opened: false,
-      run: () => {
-        const current = ctx.sessions.current();
-        if (!current) return;
-        ctx.layout.open(`${ctx.id}:${NUDGE_PANEL_TAB_ID}`, current, { tab: "select" });
-      },
+      opened: panelOpened(),
+      run: openPanel,
+    }));
+
+    ctx.add(MenuItem, (): MenuItem | undefined => {
+      if (ctx.list(LauncherOwner).some((owner) => owner.ownsNewTab)) return undefined;
+      return {
+        menu: "session.panel",
+        id: "nudge-telemetry-launcher",
+        title: "Nudges",
+        icon: "notifications",
+        order: 140,
+        description: "Nudge fires, gate decisions, and mute state",
+        opened: false,
+        run: openPanel,
+      };
     });
 
     return () => clearInterval(nudgeBadgeTimer);
