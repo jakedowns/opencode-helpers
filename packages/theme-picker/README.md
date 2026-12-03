@@ -2,6 +2,8 @@
 
 # @jakedowns/opencode-theme-picker
 
+<p><a href="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/theme-picker/themes.png"><img src="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/theme-picker/themes.png" width="420" alt="Theme grid showing every built-in theme with its palette"></a><br><sub>Mock session data, rendered from the real desktop panel.</sub></p>
+
 A local OpenCode plugin that cycles, previews, edits and saves color themes. The
 TUI entry writes `theme.name` into `cli.json` and theme documents into
 `~/.config/opencode/themes`; the desktop entry adds a grid panel and registers

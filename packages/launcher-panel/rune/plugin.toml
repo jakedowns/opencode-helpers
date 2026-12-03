@@ -1,0 +1,14 @@
+# Ported from src/gui.tsx. Rune cannot enumerate the side region's panels: no service lists
+# the host's panel menu, so this grid is a curated list of the first-party panels this repo
+# ships plus rune-test, with published LauncherTiles merged in when a contract provides them.
+# The host's own panels (Review, Terminal, File, Browser) are not listed. See README >
+# OpenCode (Rune) for the degradation, and init.js for the fenced CURATED constant.
+id = "jakedowns-launcher"
+name = "Launcher"
+version = "1.0.0"
+contract = "1.15"
+description = "First-party side panels as a labelled grid; a curated list, because Rune cannot enumerate panels"
+
+[[stores]]
+name = "layout"
+scope = "global"

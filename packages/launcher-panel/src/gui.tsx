@@ -2,6 +2,8 @@
  * Launcher: the session's side panels as a responsive grid. It reads the host's
  * own `session.panel` menu, so every plugin (and the built-in panels) opens from
  * one place: the host's own panels first, then the tiles our packages publish.
+ * The Customize button reorders and hides tiles, and that user layout wins over
+ * the order each package asks for.
  *
  * Three columns at a normal side width, two as the pane narrows, one on a phone.
  * The host's own launcher lists the same items; this page is for people who want
@@ -53,9 +55,14 @@ const LauncherOwner = Registry.define<LauncherOwner>("@jakedowns/opencode-launch
  * panels (Review, Browser, Terminal, Open file) plus any package that publishes
  * no tile; `false` is a tile from one of our packages. The two groups list
  * apart, built-ins first, until a user's drag order replaces this.
+ *
+ * `key` is what a saved layout refers to. A tile's id is unique across
+ * packages, so `tile:<id>` is stable. A host row's id is only unique within one
+ * plugin (`review` and the file panel both use `open`), so `host:<title>` names
+ * it; a retitled panel therefore forgets its place.
  */
 type Entry = {
-  readonly id: string;
+  readonly key: string;
   readonly title: string;
   readonly description?: string;
   readonly icon?: IconName;
@@ -87,7 +94,45 @@ function readConfig(): LauncherConfig {
   }
 }
 
-const muted = { color: "rgba(127,127,127,1)", opacity: "0.9" } as const;
+/**
+ * The host's own panels, by title. `side.menu()` does not say which plugin
+ * contributed an item: the host keeps `${plugin}:${id}` internally and strips it
+ * before handing the list over. So this hardcoded set is the stand-in, the same
+ * way `order` was hardcoded until drag order landed. Anything not on it is ours
+ * or another plugin's, and groups with the custom tiles.
+ *
+ * Replace this when the host exposes an origin field on `SessionPanelMenuItem`.
+ */
+const BUILTIN_PANELS = new Set(["Review", "Browser", "Terminal", "Open file"]);
+
+/**
+ * The user's own layout, saved in this window's localStorage: the tile order
+ * they dragged, and the tiles they hid. Absent fields mean "the packages'
+ * order" and "nothing hidden", so Reset is just clearing the entry.
+ *
+ *   localStorage["opencode-helpers:launcher.layout"] = '{"order":["host:Browser"],"hidden":["tile:media"]}'
+ */
+const LAYOUT_KEY = "opencode-helpers:launcher.layout";
+type LauncherLayout = {
+  readonly order?: readonly string[];
+  readonly hidden?: readonly string[];
+};
+
+function readLayout(): LauncherLayout {
+  try {
+    const raw = localStorage.getItem(LAYOUT_KEY);
+    const value: unknown = raw ? JSON.parse(raw) : undefined;
+    if (!value || typeof value !== "object") return {};
+    const layout = value as { order?: unknown; hidden?: unknown };
+    const keys = (input: unknown): string[] =>
+      Array.isArray(input) ? input.filter((key): key is string => typeof key === "string") : [];
+    const order = keys(layout.order);
+    const hidden = keys(layout.hidden);
+    return { ...(order.length ? { order } : {}), ...(hidden.length ? { hidden } : {}) };
+  } catch {
+    return {};
+  }
+}
 
 export default Plugin.define({
   i18n: {
@@ -109,11 +154,23 @@ export default Plugin.define({
         // Private mode or a full quota: the toggle still applies to this window.
       }
     };
+    const [layout, setLayout] = createSignal(readLayout());
+    const saveLayout = (next: LauncherLayout) => {
+      setLayout(next);
+      try {
+        if (!next.order?.length && !next.hidden?.length) localStorage.removeItem(LAYOUT_KEY);
+        else localStorage.setItem(LAYOUT_KEY, JSON.stringify(next));
+      } catch {
+        // Private mode or a full quota: the change still applies to this window.
+      }
+    };
     const syncConfig = (event: StorageEvent) => {
       if (event.key === CONFIG_KEY) setConfig(readConfig());
+      if (event.key === LAYOUT_KEY) setLayout(readLayout());
     };
     window.addEventListener("storage", syncConfig);
     onCleanup(() => window.removeEventListener("storage", syncConfig));
+
 
     const tab: PanelTab = {
       id: TAB,
@@ -141,11 +198,16 @@ export default Plugin.define({
     });
 
     function Body() {
+      const [customize, setCustomize] = createSignal(false);
+      const [dragging, setDragging] = createSignal<string | null>(null);
+      const [drop, setDrop] = createSignal<{ key: string; after: boolean } | null>(null);
+      const hidden = createMemo(() => new Set(layout().hidden ?? []));
+
       // Our own tiles come from the Launcher registry: each package withdraws
       // its `session.panel` row while this page owns the New tab view. The
       // host's own rows (Review, Browser, Terminal, Open file) and any package
       // that publishes no tile still come from `side.menu`.
-      const items = createMemo<Entry[]>(() => {
+      const all = createMemo<Entry[]>(() => {
         const own = ctx.list(LauncherTiles);
         const titles = new Set(own.map((tile) => tile.title));
         const host = ctx.layout.side.menu().filter(
@@ -153,17 +215,17 @@ export default Plugin.define({
         );
         const entries: Entry[] = [
           ...host.map((item) => ({
-            id: item.id,
+            key: `host:${item.title}`,
             title: item.title,
             description: item.description,
             icon: item.icon,
             order: item.order ?? 0,
             opened: item.opened === true,
-            builtin: true,
+            builtin: BUILTIN_PANELS.has(item.title),
             run: () => item.run(),
           })),
           ...own.map((tile) => ({
-            id: tile.id,
+            key: `tile:${tile.id}`,
             title: tile.title,
             description: tile.description,
             icon: tile.icon,
@@ -173,52 +235,213 @@ export default Plugin.define({
             run: () => tile.run(),
           })),
         ];
-        // Hard-coded grouping for now: built-ins first in the host's order, then
-        // our tiles. This becomes a stored drag order later.
+        // The packages' order: built-ins first in the host's order, then our
+        // tiles. A saved drag order below replaces it.
         return entries.sort((a, b) =>
           a.builtin === b.builtin ? a.order - b.order : a.builtin ? -1 : 1,
         );
       });
 
+      // A stored order wins over the packages' order. A tile installed after
+      // the order was saved ranks after the stored keys, so it still shows up.
+      const ordered = createMemo<Entry[]>(() => {
+        const base = all();
+        const stored = layout().order;
+        if (!stored?.length) return base;
+        const rank = new Map(stored.map((key, index) => [key, index]));
+        return base
+          .map((entry, index) => ({ entry, index }))
+          .sort((a, b) => {
+            const left = rank.get(a.entry.key);
+            const right = rank.get(b.entry.key);
+            if (left === undefined && right === undefined) return a.index - b.index;
+            if (left === undefined) return 1;
+            if (right === undefined) return -1;
+            return left - right;
+          })
+          .map((row) => row.entry);
+      });
+
+      // Hidden tiles stay in the list while customizing, so they can come back.
+      const shown = createMemo(() => ordered().filter((entry) => customize() || !hidden().has(entry.key)));
+
+      const hasLayout = () =>
+        (layout().order?.length ?? 0) > 0 || (layout().hidden?.length ?? 0) > 0;
+
+      const move = (fromKey: string, toKey: string, after: boolean) => {
+        const keys = ordered().map((entry) => entry.key);
+        const from = keys.indexOf(fromKey);
+        const at = keys.indexOf(toKey);
+        if (from < 0 || at < 0 || from === at) return;
+        keys.splice(from, 1);
+        let insert = at + (after ? 1 : 0);
+        if (from < at) insert -= 1;
+        keys.splice(insert, 0, fromKey);
+        saveLayout({ ...layout(), order: keys });
+      };
+
+      const shift = (key: string, delta: number) => {
+        const keys = ordered().map((entry) => entry.key);
+        const from = keys.indexOf(key);
+        const to = from + delta;
+        if (from < 0 || to < 0 || to >= keys.length) return;
+        keys.splice(from, 1);
+        keys.splice(to, 0, key);
+        saveLayout({ ...layout(), order: keys });
+      };
+
+      const toggleHidden = (key: string) => {
+        const next = new Set(hidden());
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        saveLayout({ ...layout(), hidden: [...next] });
+      };
+
       return (
-        <div style={{ display: "flex", "flex-direction": "column", height: "100%", "min-height": "0", "font-size": "13px", "line-height": "1.4" }}>
-          <div style={{ display: "flex", "align-items": "baseline", gap: "8px", padding: "10px 12px", "border-bottom": "1px solid rgba(127,127,127,0.22)" }}>
+        <div class="launcher-root" data-customize={customize()}>
+          <div class="launcher-head">
             <b>{ctx.t("title")}</b>
-            <span style={{ ...muted, "font-size": "11.5px" }}>
-              {items().length} panel{items().length === 1 ? "" : "s"}
-            </span>
+            <Show
+              when={!customize()}
+              fallback={<span class="launcher-hint">Drag to reorder · Alt+← → moves</span>}
+            >
+              <span class="launcher-count">
+                {shown().length} panel{shown().length === 1 ? "" : "s"}
+              </span>
+              <Show when={hidden().size > 0}>
+                <button type="button" class="launcher-link" onClick={() => setCustomize(true)}>
+                  {hidden().size} hidden
+                </button>
+              </Show>
+            </Show>
+            <span class="launcher-spacer" />
+            <Show when={customize() && hasLayout()}>
+              <ctx.ui.Button
+                variant="ghost-muted"
+                size="small"
+                icon="outline-reset"
+                onClick={() => saveLayout({})}
+              >
+                Reset
+              </ctx.ui.Button>
+            </Show>
+            <ctx.ui.IconButton
+              icon="sliders"
+              size="small"
+              variant="ghost-muted"
+              pressed={customize()}
+              label={customize() ? "Done customizing" : "Customize panels"}
+              onClick={() => setCustomize(!customize())}
+            />
           </div>
 
           <Show
-            when={items().length > 0}
-            fallback={<p style={{ margin: "18px 12px", ...muted, "font-size": "12.5px" }}>No panels to open yet.</p>}
+            when={shown().length > 0}
+            fallback={
+              <p class="launcher-empty">
+                {hidden().size > 0 ? "Every panel is hidden." : "No panels to open yet."}
+              </p>
+            }
           >
             <div class="launcher-wrap">
               <div class="launcher-grid">
-                <For each={items()}>
+                <For each={shown()}>
                   {(item) => (
-                    <button
-                      type="button"
-                      class="launcher-tile"
-                      data-kind={item.builtin ? "builtin" : "custom"}
-                      title={
-                        (item.builtin ? "Built-in · " : "") +
-                        (item.description ? item.title + " · " + item.description : item.title)
-                      }
-                      aria-label={item.title}
-                      onClick={() => item.run()}
+                    <div
+                      class="launcher-cell"
+                      data-hidden={hidden().has(item.key) ? "true" : undefined}
                     >
-                      <span class="launcher-icon">
-                        <ctx.ui.Icon name={item.icon ?? ICON} size="large" />
-                      </span>
-                      <span class="launcher-title">{item.title}</span>
-                      <Show when={item.description}>
-                        <span class="launcher-desc">{item.description}</span>
+                      <button
+                        type="button"
+                        class="launcher-tile"
+                        data-kind={item.builtin ? "builtin" : "custom"}
+                        data-drop={
+                          drop()?.key === item.key ? (drop()!.after ? "after" : "before") : undefined
+                        }
+                        data-dragging={dragging() === item.key ? "true" : undefined}
+                        draggable={customize()}
+                        title={
+                          (item.builtin ? "Built-in · " : "") +
+                          (item.description ? item.title + " · " + item.description : item.title)
+                        }
+                        aria-label={item.title}
+                        onClick={() => item.run()}
+                        onDragStart={(event) => {
+                          if (!customize()) {
+                            event.preventDefault();
+                            return;
+                          }
+                          setDragging(item.key);
+                          event.dataTransfer?.setData("text/plain", item.key);
+                          if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+                        }}
+                        onDragEnd={() => {
+                          setDragging(null);
+                          setDrop(null);
+                        }}
+                        onDragOver={(event) => {
+                          const from = dragging();
+                          if (!from || from === item.key) return;
+                          event.preventDefault();
+                          if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+                          const rect = event.currentTarget.getBoundingClientRect();
+                          setDrop({
+                            key: item.key,
+                            after: event.clientX > rect.left + rect.width / 2,
+                          });
+                        }}
+                        onDragLeave={() => {
+                          if (drop()?.key === item.key) setDrop(null);
+                        }}
+                        onDrop={(event) => {
+                          event.preventDefault();
+                          const from = dragging();
+                          const target = drop();
+                          setDragging(null);
+                          setDrop(null);
+                          if (from) move(from, item.key, target?.after ?? false);
+                        }}
+                        onKeyDown={(event) => {
+                          if (!customize() || !event.altKey) return;
+                          const delta =
+                            event.key === "ArrowLeft" || event.key === "ArrowUp"
+                              ? -1
+                              : event.key === "ArrowRight" || event.key === "ArrowDown"
+                                ? 1
+                                : 0;
+                          if (delta === 0) return;
+                          event.preventDefault();
+                          shift(item.key, delta);
+                        }}
+                      >
+                        <span class="launcher-icon">
+                          <ctx.ui.Icon name={item.icon ?? ICON} size="large" />
+                        </span>
+                        <span class="launcher-title">{item.title}</span>
+                        <Show when={item.description}>
+                          <span class="launcher-desc">{item.description}</span>
+                        </Show>
+                        <Show when={item.opened}>
+                          <span class="launcher-open" title="Already open" />
+                        </Show>
+                      </button>
+                      <Show when={customize()}>
+                        <span class="launcher-eye">
+                          <ctx.ui.IconButton
+                            icon={hidden().has(item.key) ? "outline-eye-slash" : "eye"}
+                            size="small"
+                            variant="ghost"
+                            label={
+                              hidden().has(item.key) ? "Show " + item.title : "Hide " + item.title
+                            }
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              toggleHidden(item.key);
+                            }}
+                          />
+                        </span>
                       </Show>
-                      <Show when={item.opened}>
-                        <span class="launcher-open" title="Already open" />
-                      </Show>
-                    </button>
+                    </div>
                   )}
                 </For>
               </div>
@@ -226,6 +449,55 @@ export default Plugin.define({
           </Show>
 
           <style>{`
+            .launcher-root {
+              display: flex;
+              flex-direction: column;
+              height: 100%;
+              min-height: 0;
+              font-size: 13px;
+              line-height: 1.4;
+            }
+            .launcher-head {
+              display: flex;
+              align-items: center;
+              gap: 8px;
+              padding: 6px 8px 6px 12px;
+              border-bottom: 1px solid rgba(127,127,127,0.22);
+              min-height: 40px;
+              box-sizing: border-box;
+            }
+            .launcher-count {
+              color: rgba(127,127,127,1);
+              opacity: 0.9;
+              font-size: 11.5px;
+            }
+            .launcher-hint {
+              color: rgba(127,127,127,1);
+              opacity: 0.9;
+              font-size: 10.5px;
+              white-space: nowrap;
+              overflow: hidden;
+              text-overflow: ellipsis;
+            }
+            .launcher-spacer {
+              flex: 1;
+            }
+            .launcher-link {
+              padding: 0;
+              border: 0;
+              background: none;
+              color: rgba(120, 160, 230, 0.95);
+              font: inherit;
+              font-size: 11px;
+              cursor: pointer;
+              text-decoration: underline;
+            }
+            .launcher-empty {
+              margin: 18px 12px;
+              color: rgba(127,127,127,1);
+              opacity: 0.9;
+              font-size: 12.5px;
+            }
             .launcher-wrap {
               flex: 1;
               min-height: 0;
@@ -246,6 +518,10 @@ export default Plugin.define({
             @container (max-width: 160px) {
               .launcher-grid { grid-template-columns: minmax(0, 1fr); }
             }
+            .launcher-cell {
+              position: relative;
+              min-width: 0;
+            }
             .launcher-tile {
               position: relative;
               display: flex;
@@ -255,6 +531,7 @@ export default Plugin.define({
               gap: 6px;
               min-height: 92px;
               width: 100%;
+              box-sizing: border-box;
               padding: 12px 8px 10px;
               border: 1px solid rgba(127,127,127,0.25);
               border-radius: 10px;
@@ -287,6 +564,38 @@ export default Plugin.define({
             }
             .launcher-tile[data-kind="builtin"] .launcher-desc {
               color: rgba(120, 160, 230, 0.95);
+            }
+            /* Customize: tiles lift, the dragged one fades, and the neighbour
+               under the pointer shows which edge the tile will land on. */
+            .launcher-root[data-customize="true"] .launcher-tile {
+              cursor: grab;
+            }
+            .launcher-tile[data-dragging="true"] {
+              opacity: 0.45;
+              cursor: grabbing;
+            }
+            .launcher-tile[data-drop="before"] {
+              box-shadow: inset 3px 0 0 rgba(86, 145, 255, 0.9);
+            }
+            .launcher-tile[data-drop="after"] {
+              box-shadow: inset -3px 0 0 rgba(86, 145, 255, 0.9);
+            }
+            .launcher-root[data-customize="true"] .launcher-open {
+              display: none;
+            }
+            .launcher-cell[data-hidden="true"] .launcher-tile {
+              opacity: 0.4;
+              border-style: dashed;
+            }
+            .launcher-cell[data-hidden="true"] .launcher-tile:hover {
+              opacity: 0.65;
+            }
+            .launcher-eye {
+              position: absolute;
+              top: 2px;
+              right: 2px;
+              border-radius: 6px;
+              background: rgba(127,127,127,0.16);
             }
             .launcher-icon {
               display: flex;

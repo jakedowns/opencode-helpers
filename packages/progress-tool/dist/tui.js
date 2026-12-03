@@ -11,20 +11,132 @@ import { For, Show, createSignal } from "solid-js";
 import { Plugin, usePlugin } from "@opencode/plugin/tui";
 
 // ../../../../../../../private/var/folders/f3/csf3dq8j22d7l2x493rgnj8m0000gn/T/opencode/build/progress-gui/src/state.ts
-import fs from "node:fs";
+import fs2 from "node:fs";
 import os from "node:os";
+import path2 from "node:path";
+
+// ../../../../../../../private/var/folders/f3/csf3dq8j22d7l2x493rgnj8m0000gn/T/opencode/build/progress-gui/src/nudge-scopes.ts
+import fs from "node:fs";
 import path from "node:path";
+function nudgeScopesPath(stateFile = stateFilePath()) {
+  return path.join(path.dirname(stateFile), ".opencode-progress-nudge-scopes.json");
+}
+function normalizeNudgeDirectory(directory) {
+  if (typeof directory !== "string") return void 0;
+  const trimmed = directory.trim();
+  if (!trimmed) return void 0;
+  const resolved = path.resolve(trimmed);
+  const root = path.parse(resolved).root;
+  return resolved.length > root.length ? resolved.replace(/[\\/]+$/, "") : resolved;
+}
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return void 0;
+  }
+}
+function booleanRecord(raw) {
+  if (!raw || typeof raw !== "object") return void 0;
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!key || typeof value !== "boolean") continue;
+    out[key] = value;
+  }
+  return Object.keys(out).length > 0 ? out : void 0;
+}
+function stringRecord(raw) {
+  if (!raw || typeof raw !== "object") return void 0;
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const dir = normalizeNudgeDirectory(value);
+    if (!key || !dir) continue;
+    out[key] = dir;
+  }
+  return Object.keys(out).length > 0 ? out : void 0;
+}
+function readNudgeScopePrefs(stateFile = stateFilePath()) {
+  const parsed = readJson(nudgeScopesPath(stateFile));
+  if (!parsed || typeof parsed !== "object") return {};
+  const raw = parsed;
+  const prefs = {};
+  if (typeof raw.global === "boolean") prefs.global = raw.global;
+  const workspaces = booleanRecord(raw.workspaces);
+  if (workspaces) prefs.workspaces = workspaces;
+  const sessions = booleanRecord(raw.sessions);
+  if (sessions) prefs.sessions = sessions;
+  const sessionDirs = stringRecord(raw.sessionDirs);
+  if (sessionDirs) prefs.sessionDirs = sessionDirs;
+  return prefs;
+}
+function writeNudgeScopePrefs(prefs, stateFile = stateFilePath()) {
+  const file = nudgeScopesPath(stateFile);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const clean = {};
+    if (typeof prefs.global === "boolean") clean.global = prefs.global;
+    if (prefs.workspaces && Object.keys(prefs.workspaces).length > 0) {
+      clean.workspaces = { ...prefs.workspaces };
+    }
+    if (prefs.sessions && Object.keys(prefs.sessions).length > 0) {
+      clean.sessions = { ...prefs.sessions };
+    }
+    if (prefs.sessionDirs && Object.keys(prefs.sessionDirs).length > 0) {
+      clean.sessionDirs = { ...prefs.sessionDirs };
+    }
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(clean, null, 2)}
+`, {
+      encoding: "utf8",
+      mode: 384
+    });
+    fs.renameSync(tmp, file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function forgetSessionNudgeScopes(sessionID, stateFile = stateFilePath()) {
+  if (!sessionID) return;
+  const prefs = readNudgeScopePrefs(stateFile);
+  let changed = false;
+  if (prefs.sessions?.[sessionID] !== void 0) {
+    delete prefs.sessions[sessionID];
+    changed = true;
+  }
+  if (prefs.sessionDirs?.[sessionID] !== void 0) {
+    delete prefs.sessionDirs[sessionID];
+    changed = true;
+  }
+  if (changed) writeNudgeScopePrefs(prefs, stateFile);
+}
+function forgetAllSessionNudgeScopes(stateFile = stateFilePath()) {
+  const prefs = readNudgeScopePrefs(stateFile);
+  if (!prefs.sessions && !prefs.sessionDirs) return;
+  delete prefs.sessions;
+  delete prefs.sessionDirs;
+  writeNudgeScopePrefs(prefs, stateFile);
+}
+
+// ../../../../../../../private/var/folders/f3/csf3dq8j22d7l2x493rgnj8m0000gn/T/opencode/build/progress-gui/src/state.ts
 function stateFilePath() {
-  return process.env.PROGRESS_STATE_PATH || path.join(process.env.HOME || process.env.USERPROFILE || os.tmpdir(), ".opencode-progress-state.json");
+  return process.env.PROGRESS_STATE_PATH || path2.join(process.env.HOME || process.env.USERPROFILE || os.tmpdir(), ".opencode-progress-state.json");
+}
+function promptOriginDirPath() {
+  return process.env.PROGRESS_ORIGIN_DIR || `${stateFilePath()}.origins`;
+}
+function promptOriginFilePath(sessionID) {
+  const safe = String(sessionID || "").replace(/[^a-zA-Z0-9_-]/g, "_");
+  return path2.join(promptOriginDirPath(), `${safe}.json`);
 }
 var stateSafetyCache = /* @__PURE__ */ new Map();
 function assertWritableStateFile(file) {
-  if (path.extname(file).toLowerCase() !== ".json") {
+  if (path2.extname(file).toLowerCase() !== ".json") {
     throw new Error(`Refusing to write progress state to ${file}: expected a .json file`);
   }
   let stat;
   try {
-    stat = fs.statSync(file);
+    stat = fs2.statSync(file);
   } catch {
     return;
   }
@@ -36,7 +148,7 @@ function assertWritableStateFile(file) {
   if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return;
   let parsed;
   try {
-    parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    parsed = JSON.parse(fs2.readFileSync(file, "utf8"));
   } catch {
     throw new Error(
       `Refusing to overwrite ${file}: not valid JSON (PROGRESS_STATE_PATH must point at a progress state file)`
@@ -50,7 +162,7 @@ function assertWritableStateFile(file) {
 }
 function readProgressState() {
   try {
-    const parsed = JSON.parse(fs.readFileSync(stateFilePath(), "utf8"));
+    const parsed = JSON.parse(fs2.readFileSync(stateFilePath(), "utf8"));
     if (parsed && typeof parsed === "object" && parsed.entries && typeof parsed.entries === "object") {
       return parsed;
     }
@@ -60,11 +172,11 @@ function readProgressState() {
 }
 var SESSION_LINK_TTL_MS = 30 * 24 * 60 * 60 * 1e3;
 function sessionMapFilePath() {
-  return process.env.PROGRESS_SESSION_MAP_PATH || path.join(path.dirname(stateFilePath()), ".opencode-progress-sessions.json");
+  return process.env.PROGRESS_SESSION_MAP_PATH || path2.join(path2.dirname(stateFilePath()), ".opencode-progress-sessions.json");
 }
 function readSessionMap() {
   try {
-    const parsed = JSON.parse(fs.readFileSync(sessionMapFilePath(), "utf8"));
+    const parsed = JSON.parse(fs2.readFileSync(sessionMapFilePath(), "utf8"));
     const links = parsed && typeof parsed === "object" && "links" in parsed ? parsed.links : parsed;
     if (!links || typeof links !== "object") return {};
     const map = {};
@@ -92,11 +204,11 @@ function writeDismissal(key, status) {
   let locked = false;
   for (let attempt = 0; attempt < 10 && !locked; attempt++) {
     try {
-      fs.writeFileSync(lock, String(process.pid), { flag: "wx" });
+      fs2.writeFileSync(lock, String(process.pid), { flag: "wx" });
       locked = true;
     } catch {
       try {
-        if (Date.now() - fs.statSync(lock).mtimeMs > 15e3) fs.unlinkSync(lock);
+        if (Date.now() - fs2.statSync(lock).mtimeMs > 15e3) fs2.unlinkSync(lock);
       } catch {
       }
       try {
@@ -114,8 +226,8 @@ function writeDismissal(key, status) {
     state2.version = state2.version ?? 2;
     assertWritableStateFile(file);
     const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(state2, null, 2));
-    fs.renameSync(tmp, file);
+    fs2.writeFileSync(tmp, JSON.stringify(state2, null, 2));
+    fs2.renameSync(tmp, file);
     console.log(`[opencode-progress] dismissal persisted key=${key} status=${status} at=${entry.dismissed.at}`);
     return true;
   } catch (error) {
@@ -123,7 +235,7 @@ function writeDismissal(key, status) {
     return false;
   } finally {
     try {
-      fs.unlinkSync(lock);
+      fs2.unlinkSync(lock);
     } catch {
     }
   }
@@ -134,11 +246,11 @@ function mutateStateFile(mutator) {
   let locked = false;
   for (let attempt = 0; attempt < 10 && !locked; attempt++) {
     try {
-      fs.writeFileSync(lock, String(process.pid), { flag: "wx" });
+      fs2.writeFileSync(lock, String(process.pid), { flag: "wx" });
       locked = true;
     } catch {
       try {
-        if (Date.now() - fs.statSync(lock).mtimeMs > 15e3) fs.unlinkSync(lock);
+        if (Date.now() - fs2.statSync(lock).mtimeMs > 15e3) fs2.unlinkSync(lock);
       } catch {
       }
       try {
@@ -154,15 +266,15 @@ function mutateStateFile(mutator) {
     if (!write) return value;
     state2.version = state2.version ?? 2;
     const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(state2, null, 2));
-    fs.renameSync(tmp, file);
+    fs2.writeFileSync(tmp, JSON.stringify(state2, null, 2));
+    fs2.renameSync(tmp, file);
     return value;
   } catch (error) {
     console.error("[opencode-progress] state write failed", String(error));
     return void 0;
   } finally {
     try {
-      fs.unlinkSync(lock);
+      fs2.unlinkSync(lock);
     } catch {
     }
   }
@@ -286,6 +398,11 @@ function hardDeleteSession(sessionID) {
   });
   if (result) {
     removeSessionLinks(sessionID);
+    forgetSessionNudgeScopes(sessionID);
+    try {
+      fs2.unlinkSync(promptOriginFilePath(sessionID));
+    } catch {
+    }
     if (result.removed > 0) {
       console.log(
         `[opencode-progress] hard-deleted ${removed} entries session=${sessionID} freed=${result.freedBytes}B`
@@ -312,6 +429,11 @@ function hardDeleteAll() {
   });
   if (result) {
     removeSessionLinks();
+    forgetAllSessionNudgeScopes();
+    try {
+      fs2.rmSync(promptOriginDirPath(), { recursive: true, force: true });
+    } catch {
+    }
     if (result.removed > 0) {
       console.log(`[opencode-progress] hard-cleared store: ${removed} entries freed=${result.freedBytes}B`);
     }
@@ -324,11 +446,11 @@ function removeSessionLinks(sessionID) {
   let locked = false;
   for (let attempt = 0; attempt < 10 && !locked; attempt++) {
     try {
-      fs.writeFileSync(lock, String(process.pid), { flag: "wx" });
+      fs2.writeFileSync(lock, String(process.pid), { flag: "wx" });
       locked = true;
     } catch {
       try {
-        if (Date.now() - fs.statSync(lock).mtimeMs > 15e3) fs.unlinkSync(lock);
+        if (Date.now() - fs2.statSync(lock).mtimeMs > 15e3) fs2.unlinkSync(lock);
       } catch {
       }
       try {
@@ -349,8 +471,8 @@ function removeSessionLinks(sessionID) {
     }
     if (removed === 0) return 0;
     const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ links: map }, null, 2));
-    fs.renameSync(tmp, file);
+    fs2.writeFileSync(tmp, JSON.stringify({ links: map }, null, 2));
+    fs2.renameSync(tmp, file);
     console.log(
       `[opencode-progress] removed ${removed} session link${removed === 1 ? "" : "s"}${sessionID ? ` for ${sessionID}` : ""}`
     );
@@ -360,20 +482,20 @@ function removeSessionLinks(sessionID) {
     return 0;
   } finally {
     try {
-      fs.unlinkSync(lock);
+      fs2.unlinkSync(lock);
     } catch {
     }
   }
 }
 
 // ../../../../../../../private/var/folders/f3/csf3dq8j22d7l2x493rgnj8m0000gn/T/opencode/build/progress-gui/src/tasklist-prefs.ts
-import fs2 from "node:fs";
-import path2 from "node:path";
+import fs3 from "node:fs";
+import path3 from "node:path";
 function taskListPrefsPath(stateFile = stateFilePath()) {
-  return path2.join(path2.dirname(stateFile), ".opencode-progress-tasklist-prefs.json");
+  return path3.join(path3.dirname(stateFile), ".opencode-progress-tasklist-prefs.json");
 }
 function taskListStatusPath(stateFile = stateFilePath()) {
-  return path2.join(path2.dirname(stateFile), ".opencode-progress-tasklist-status.json");
+  return path3.join(path3.dirname(stateFile), ".opencode-progress-tasklist-status.json");
 }
 function normalizeTaskListView(raw) {
   return raw === "raw" ? "raw" : "ui";
@@ -388,15 +510,15 @@ function normalizeTaskListLocation(raw) {
 function normalizeTaskListOrder(raw) {
   return raw === "oldest-first" ? "oldest-first" : "newest-first";
 }
-function readJson(file) {
+function readJson2(file) {
   try {
-    return JSON.parse(fs2.readFileSync(file, "utf8"));
+    return JSON.parse(fs3.readFileSync(file, "utf8"));
   } catch {
     return void 0;
   }
 }
 function readTaskListPrefs(stateFile = stateFilePath()) {
-  const parsed = readJson(taskListPrefsPath(stateFile));
+  const parsed = readJson2(taskListPrefsPath(stateFile));
   if (!parsed || typeof parsed !== "object") return {};
   const mode = parsed.mode;
   return mode === "ui" || mode === "raw" ? { mode } : {};
@@ -404,21 +526,21 @@ function readTaskListPrefs(stateFile = stateFilePath()) {
 function writeTaskListPrefs(prefs, stateFile = stateFilePath()) {
   const file = taskListPrefsPath(stateFile);
   try {
-    fs2.mkdirSync(path2.dirname(file), { recursive: true });
+    fs3.mkdirSync(path3.dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-    fs2.writeFileSync(tmp, `${JSON.stringify(prefs, null, 2)}
+    fs3.writeFileSync(tmp, `${JSON.stringify(prefs, null, 2)}
 `, {
       encoding: "utf8",
       mode: 384
     });
-    fs2.renameSync(tmp, file);
+    fs3.renameSync(tmp, file);
     return true;
   } catch {
     return false;
   }
 }
 function readTaskListStatus(stateFile = stateFilePath()) {
-  const parsed = readJson(taskListStatusPath(stateFile));
+  const parsed = readJson2(taskListStatusPath(stateFile));
   if (!parsed || typeof parsed !== "object") return null;
   const raw = parsed;
   return {
@@ -442,9 +564,9 @@ function toggleTaskListMode(fallback = "ui", stateFile = stateFilePath()) {
 }
 
 // ../../../../../../../private/var/folders/f3/csf3dq8j22d7l2x493rgnj8m0000gn/T/opencode/build/progress-gui/src/tree-theme.ts
-import fs3 from "node:fs";
+import fs4 from "node:fs";
 import os2 from "node:os";
-import path3 from "node:path";
+import path4 from "node:path";
 
 // ../../../../../../../private/var/folders/f3/csf3dq8j22d7l2x493rgnj8m0000gn/T/opencode/build/progress-gui/src/tree.ts
 var STATUS_ORDER = {
@@ -788,27 +910,27 @@ function themePresetLabel(value) {
 var PROGRESS_PLUGIN_NAME = "@jakedowns/progress-tool-opencode-plugin";
 function globalConfigDir(env = process.env) {
   const home = env.HOME || env.USERPROFILE || os2.homedir();
-  const xdg = env.XDG_CONFIG_HOME || path3.join(home, ".config");
-  return path3.join(xdg, "opencode");
+  const xdg = env.XDG_CONFIG_HOME || path4.join(home, ".config");
+  return path4.join(xdg, "opencode");
 }
 function treeThemeConfigCandidates(directory, env = process.env) {
   const candidates = [];
   if (directory) {
-    candidates.push(path3.join(directory, "opencode.json"));
-    candidates.push(path3.join(directory, "opencode.jsonc"));
+    candidates.push(path4.join(directory, "opencode.json"));
+    candidates.push(path4.join(directory, "opencode.jsonc"));
   }
   const global = globalConfigDir(env);
-  candidates.push(path3.join(global, "opencode.json"));
-  candidates.push(path3.join(global, "opencode.jsonc"));
+  candidates.push(path4.join(global, "opencode.json"));
+  candidates.push(path4.join(global, "opencode.jsonc"));
   return [...new Set(candidates)];
 }
 function isProgressPluginPackage(ref, baseDir = process.cwd()) {
   if (typeof ref !== "string" || !ref.trim()) return false;
   if (ref.includes("progress-tool-opencode-plugin")) return true;
-  if (ref.startsWith(".") || path3.isAbsolute(ref)) {
-    const dir = path3.isAbsolute(ref) ? ref : path3.resolve(baseDir, ref);
+  if (ref.startsWith(".") || path4.isAbsolute(ref)) {
+    const dir = path4.isAbsolute(ref) ? ref : path4.resolve(baseDir, ref);
     try {
-      const pkg = JSON.parse(fs3.readFileSync(path3.join(dir, "package.json"), "utf8"));
+      const pkg = JSON.parse(fs4.readFileSync(path4.join(dir, "package.json"), "utf8"));
       return pkg?.name === PROGRESS_PLUGIN_NAME;
     } catch {
       return false;
@@ -1062,10 +1184,10 @@ function updateThemeInConfig(text, theme, options) {
   return updated;
 }
 function atomicWrite(file, body) {
-  const stat = fs3.statSync(file);
+  const stat = fs4.statSync(file);
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs3.writeFileSync(tmp, body, { encoding: "utf8", mode: stat.mode });
-  fs3.renameSync(tmp, file);
+  fs4.writeFileSync(tmp, body, { encoding: "utf8", mode: stat.mode });
+  fs4.renameSync(tmp, file);
 }
 function writeThemeToConfig(values, options = {}) {
   const theme = {};
@@ -1086,12 +1208,12 @@ function writeThemeToConfig(values, options = {}) {
   for (const file of candidates) {
     let text;
     try {
-      text = fs3.readFileSync(file, "utf8");
+      text = fs4.readFileSync(file, "utf8");
     } catch {
       continue;
     }
     const updated = updateThemeInConfig(text, theme, {
-      matches: (ref) => isProgressPluginPackage(ref, path3.dirname(file))
+      matches: (ref) => isProgressPluginPackage(ref, path4.dirname(file))
     });
     if (updated === void 0) continue;
     try {
@@ -1335,7 +1457,7 @@ function sayToastDurationMs(kind) {
 // ../../../../../../../private/var/folders/f3/csf3dq8j22d7l2x493rgnj8m0000gn/T/opencode/build/progress-gui/src/custom-nudges.ts
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import path4 from "node:path";
+import path5 from "node:path";
 var NUDGE_RULE_LIMIT = 20;
 var NUDGE_TEXT_LIMIT = 240;
 var NUDGE_PLACEHOLDERS = ["id", "title", "status", "age", "count", "action"];
@@ -1634,28 +1756,28 @@ function describeNudgeCriteria(rule) {
   return parts.length > 0 ? parts.join("; ") : "any open tree";
 }
 function findProjectRoot(directory, exists = existsSync) {
-  let current = path4.resolve(directory);
+  let current = path5.resolve(directory);
   while (true) {
-    if (exists(path4.join(current, ".git")) || exists(path4.join(current, ".opencode"))) {
+    if (exists(path5.join(current, ".git")) || exists(path5.join(current, ".opencode"))) {
       return current;
     }
-    const parent = path4.dirname(current);
-    if (parent === current) return path4.resolve(directory);
+    const parent = path5.dirname(current);
+    if (parent === current) return path5.resolve(directory);
     current = parent;
   }
 }
 function resolveNudgePaths(options) {
   const home = options.home ?? homedir();
-  const config = path4.join(home, ".config", "opencode");
+  const config = path5.join(home, ".config", "opencode");
   const projectRoot = findProjectRoot(options.directory);
   return {
-    globalFile: path4.join(config, "progress-nudge.json"),
-    projectFile: path4.join(projectRoot, ".opencode", "progress-nudge.json"),
-    sessionFile: path4.join(config, "progress-nudge-sessions.json"),
+    globalFile: path5.join(config, "progress-nudge.json"),
+    projectFile: path5.join(projectRoot, ".opencode", "progress-nudge.json"),
+    sessionFile: path5.join(config, "progress-nudge-sessions.json"),
     projectRoot
   };
 }
-function readJson2(file) {
+function readJson3(file) {
   try {
     return JSON.parse(readFileSync(file, "utf8"));
   } catch {
@@ -1663,14 +1785,14 @@ function readJson2(file) {
   }
 }
 function atomicWriteJson(file, value) {
-  mkdirSync(path4.dirname(file), { recursive: true });
+  mkdirSync(path5.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(value, null, 2)}
 `, "utf8");
   renameSync(tmp, file);
 }
 function readNudgeRuleFile(file, scope) {
-  const raw = readJson2(file);
+  const raw = readJson3(file);
   if (!raw || typeof raw !== "object") return { rules: [], errors: [] };
   const list = Array.isArray(raw.rules) ? raw.rules : [];
   const rules = [];
@@ -1740,7 +1862,7 @@ function clearNudgeRule(file, scope, id) {
   return { rules, errors: existing.errors };
 }
 function readSessionNudgeRules(file, sessionID) {
-  const raw = readJson2(file);
+  const raw = readJson3(file);
   const list = raw?.sessions?.[sessionID];
   if (!Array.isArray(list)) return { rules: [], errors: [] };
   const rules = [];
@@ -1757,7 +1879,7 @@ function readSessionNudgeRules(file, sessionID) {
   return { rules: rules.slice(0, NUDGE_RULE_LIMIT), errors };
 }
 function readSessionMapFile(file) {
-  const raw = readJson2(file);
+  const raw = readJson3(file);
   if (!raw || typeof raw !== "object" || typeof raw.sessions !== "object" || raw.sessions == null) {
     return { version: 1, sessions: {} };
   }

@@ -1,5 +1,5 @@
 id = "jakedowns-capabilities"
 name = "Capabilities"
 version = "1.0.0"
-contract = "1.0"
+contract = "1.15"
 description = "What this session can read, write and run, and which rule decides it"

@@ -231,6 +231,7 @@ export const ProgressRpc = Rpc.define({
         properties: {
           sessionID: { type: "string" },
           limit: { type: "number" },
+          directory: { type: "string" },
         },
         required: ["sessionID"],
         additionalProperties: false,
@@ -302,6 +303,22 @@ export const ProgressRpc = Rpc.define({
             items: { type: "object", additionalProperties: true },
           },
           counts: { type: "object", additionalProperties: true },
+          scopes: {
+            type: "object",
+            properties: {
+              effective: { type: "boolean" },
+              session: { anyOf: [{ type: "boolean" }, { type: "null" }] },
+              workspace: { anyOf: [{ type: "boolean" }, { type: "null" }] },
+              global: { type: "boolean" },
+              scope: {
+                type: "string",
+                enum: ["session", "workspace", "global", "default"],
+              },
+              directory: { type: "string" },
+            },
+            required: ["effective", "session", "workspace", "global", "scope"],
+            additionalProperties: false,
+          },
         },
         required: [
           "engine",
@@ -321,7 +338,42 @@ export const ProgressRpc = Rpc.define({
           "logBytes",
           "events",
           "counts",
+          "scopes",
         ],
+        additionalProperties: false,
+      },
+    },
+    nudgeSetScope: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          directory: { type: "string" },
+          scope: {
+            type: "string",
+            enum: ["session", "workspace", "global"],
+          },
+          // null clears session/workspace back to inherit; for global it
+          // returns to the default (on).
+          value: { anyOf: [{ type: "boolean" }, { type: "null" }] },
+        },
+        required: ["sessionID", "scope", "value"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          effective: { type: "boolean" },
+          session: { anyOf: [{ type: "boolean" }, { type: "null" }] },
+          workspace: { anyOf: [{ type: "boolean" }, { type: "null" }] },
+          global: { type: "boolean" },
+          scope: {
+            type: "string",
+            enum: ["session", "workspace", "global", "default"],
+          },
+          directory: { type: "string" },
+        },
+        required: ["effective", "session", "workspace", "global", "scope"],
         additionalProperties: false,
       },
     },

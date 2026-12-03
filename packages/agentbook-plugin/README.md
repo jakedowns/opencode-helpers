@@ -2,6 +2,8 @@
 
 # agentbook's panel, in OpenCode Desktop
 
+<p><a href="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/agentbook-plugin/agentbook.png"><img src="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/agentbook-plugin/agentbook.png" width="420" alt="Agentbook panel beside a mock session"></a><br><sub>Mock session data, rendered from the real desktop panel.</sub></p>
+
 A panel beside a session: its agentbook thread, its name, and the session as a
 thread, page or group on agentbook — without leaving the conversation.
 
@@ -44,6 +46,72 @@ the panel's UI because the ACP adapter supersedes it for the threads that matter
 Main-process work (signing in to the local agentbook, the page API) logs to the
 desktop app's log as `agentbook panel: …`, so a failure is visible there and not
 only in the window.
+
+## OpenCode (Rune)
+
+`rune/` is the PsychoScript half for Rune (contract 1.15). It is the same panel in
+`ui.*` nodes: this session's thread and birdname, its latest page, promote / page /
+group, copy link, and the pages and groups the thread is linked to. Actions that
+need a sign-in stay visible and say so in place instead of disappearing.
+
+```sh
+sh scripts/install-rune.sh agentbook-plugin    # copies rune/ into Rune's plugins folder
+```
+
+Rune asks to enable `jakedowns-agentbook` on the first launch, and again after any
+of its files change. The panel is also reachable from the palette as
+**Agentbook: open panel**.
+
+### Sign-in, and the redirect Rune can't stop at
+
+The desktop half signs in through agentbook's relay by reading `Location` and
+`Set-Cookie` from 302s it refuses to follow (`fetch(..., { redirect: "manual" })`).
+Rune's `HttpRequest` has no redirect control, so `rune/init.js` tries three
+things in order:
+
+1. The same three-hop flow through `Http.FetchAsync`, then **detects** whether the
+   host stopped at the 302 (`status` 3xx with a `location`). If it did, this is
+   the whole port and no fallback runs.
+2. If the host followed the redirect, the same flow through `Process.RunAsync` and
+   `curl --max-redirs 0 -D -`, with a cookie jar (`-c`/`-b`) and the
+   `tailscale-user-login` header. Missing `curl` and a refused spawn are ordinary
+   failures, not crashes.
+3. If neither finishes, the panel explains the limitation and asks for a pasted
+   `agentbook_session` cookie (`ctx.CreateEditor` + `Store.Value`). The cookie is
+   validated against `/api/auth/me` before it is trusted, and agentbook's own
+   `?signin=…` reason is shown when there is one.
+
+The cookie is cached in the plugin's `cookie` store, reused, and never logged. A
+401/403 from a later call forgets it and runs sign-in once more, so an expired
+cookie is a re-auth path rather than a permanent error. The thread URL and
+birdname are cached in the `threads` store, so the panel can still name and link a
+thread while agentbook is signed out.
+
+### What differs from the desktop half
+
+- Rune's plugin surface has no message client here, so a thread, page or group is
+  built from the session's title, id and folder, not its conversation text.
+- The Launcher tile and the `LauncherTiles`/`LauncherOwner` registry handoff are
+  Electron-only. Rune gets one **Agentbook: open panel** command instead.
+- The Electron dialogs' editable title/description step is not reproduced: the
+  Rune panel writes directly and confirms the result in place.
+- `acpThreadId` keeps the clean `acp-opencode-<session>` branch. The hash branch
+  needs SHA-256, which this host does not expose; real OpenCode session ids take
+  the clean branch.
+
+### Typecheck
+
+The Rune half is plain CommonJS, checked against the generated contract types:
+
+```sh
+node node_modules/typescript/lib/tsc.js --noEmit -p packages/agentbook-plugin/rune/tsconfig.json
+```
+
+`rune/tsconfig.json` is the check itself: `allowJs`, `checkJs`, `strict`,
+`skipLibCheck`, `lib: ["ES2022"]`, `types: []`, over the rune sources and
+`docs/psychoscript/opencode.d.ts` plus `docs/psychoscript/types/*.d.ts`. That
+`types: []` matters: the ambient contract declares DOM-adjacent globals that
+collide with `lib.dom`.
 
 ## Build
 

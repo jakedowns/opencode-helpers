@@ -6,8 +6,8 @@
  * tree, including nested children.
  */
 
-import { ComposerPill, Command, MenuItem, Panel, Plugin, Style } from "@opencode/plugin/gui";
-import type { MountedSession } from "@opencode/plugin/gui";
+import { ComposerPill, Command, MenuItem, Panel, Plugin, Registry, Style } from "@opencode/plugin/gui";
+import type { IconName, MountedSession } from "@opencode/plugin/gui";
 import { ErrorBoundary, For, Index, Show, batch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { displayVersion } from "./build-version.js";
 import { feedbackIssueUrl, releasesUrl } from "./feedback.js";
@@ -71,6 +71,29 @@ import {
 import type { ProgressEntry, SayNote, TreeNode } from "./types.js";
 
 type GuiNote = SayNote & { rootSessionId?: string };
+
+/**
+ * The launcher panel's handoff, with the same registry ids as the other helper
+ * packages: while that page owns the New tab view, each package withdraws its
+ * own `session.panel` row and publishes a tile instead. The ids are fixed, so
+ * neither side imports the other, and a package installed without the launcher
+ * still shows its own New tab row.
+ */
+type LauncherTile = {
+  /** Unique across packages, e.g. `"review"`. */
+  readonly id: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly icon: IconName;
+  readonly order: number;
+  /** The tile's tab is already open; draws the dot. */
+  readonly opened: boolean;
+  run(): void;
+};
+const LauncherTiles = Registry.define<LauncherTile>("@jakedowns/opencode-launcher-panel.tiles");
+const LauncherOwner = Registry.define<{ readonly ownsNewTab: boolean }>(
+  "@jakedowns/opencode-launcher-panel.owner",
+);
 
 type GuiState = {
   entries: Record<string, ProgressEntry>;
@@ -195,6 +218,8 @@ function MenuRow(props: {
   depth: number;
   options: BarOptions;
   onDismiss?: () => void;
+  /** Jump the conversation to the prompt that last updated this entry. */
+  onJump?: () => void;
   leaving?: boolean;
   leaveDelayMs?: number;
   hasChildren?: boolean;
@@ -522,6 +547,34 @@ function MenuRow(props: {
         </Show>
         </Show>
       </div>
+      <Show when={props.onJump && props.node.origin?.messageId}>
+        <button
+          type="button"
+          class="progress-pill-button"
+          title="Jump to chat"
+          aria-label="Jump to chat"
+          onClick={(event: MouseEvent) => {
+            event.stopPropagation();
+            props.onJump?.();
+          }}
+          style={{
+            flex: "0 0 auto",
+            border: "0",
+            background: "transparent",
+            color: "inherit",
+            opacity: rowHovered() || ultra() ? "0.7" : "0.4",
+            width: ultra() ? "18px" : "22px",
+            height: ultra() ? "18px" : "22px",
+            "margin-top": ultra() ? "-1px" : "0",
+            cursor: "pointer",
+            "line-height": "1",
+            "font-size": "12px",
+            padding: "0",
+          }}
+        >
+          ↩
+        </button>
+      </Show>
       <Show when={props.onDismiss}>
         <button
           type="button"
@@ -687,6 +740,66 @@ export default Plugin.define({
     let alive = true;
     let inFlight = false;
 
+    /**
+     * Jump the conversation to a progress update's origin.
+     *
+     * The timeline seeks on a `#message-<promptId>` hash and only accepts user
+     * prompt ids — exactly what the server plugin records. The app's router
+     * intercepts same-origin anchor clicks, so a synthetic click is the
+     * cleanest way from a plugin to move the hash without a private API.
+     */
+    let pendingJump: { sessionId: string; messageId: string } | null = null;
+    const jumpHash = (messageId: string) => `message-${messageId}`;
+
+    const scrollToChatMessage = (messageId: string) => {
+      if (typeof document === "undefined") return;
+      const url = new URL(window.location.href);
+      url.hash = jumpHash(messageId);
+      const anchor = document.createElement("a");
+      anchor.href = url.toString();
+      anchor.setAttribute("replace", "");
+      anchor.setAttribute("link", "");
+      anchor.style.display = "none";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      // Fallback for a host that does not intercept the click: update the URL
+      // and notify the router like a back/forward transition would.
+      queueMicrotask(() => {
+        if (window.location.hash === `#${jumpHash(messageId)}`) return;
+        window.history.replaceState(window.history.state, "", url);
+        window.dispatchEvent(new PopStateEvent("popstate", { state: window.history.state }));
+      });
+    };
+
+    const jumpToOrigin = (origin: ProgressEntry["origin"]) => {
+      const messageId = origin?.messageId;
+      if (!messageId) return;
+      const current = ctx.sessions.current();
+      if (!current) return;
+      if (origin.sessionId && origin.sessionId !== current.id) {
+        pendingJump = { sessionId: origin.sessionId, messageId };
+        ctx.tabs.open({ server: current.server.id, id: origin.sessionId }, { focus: true });
+        setTimeout(() => {
+          if (pendingJump?.messageId === messageId) pendingJump = null;
+        }, 4000);
+        return;
+      }
+      scrollToChatMessage(messageId);
+    };
+
+    createEffect(() => {
+      const current = ctx.sessions.current();
+      const jump = pendingJump;
+      if (!jump || !current || current.id !== jump.sessionId) return;
+      pendingJump = null;
+      // The timeline's hash effect registers during the route's first render;
+      // wait a frame so the change lands after it, not before.
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => scrollToChatMessage(jump.messageId))
+      );
+    });
+
     // Unread warn/block nudges for the Nudges tab dot. The watermark advances
     // as events are counted so a slow poll does not double-count them.
     const [nudgeAttention, setNudgeAttention] = createSignal(0);
@@ -773,6 +886,15 @@ export default Plugin.define({
      * The host's `rpc(contract)` is typed as an untyped client in this
      * environment; give the handful of methods we call their real shapes.
      */
+    type NudgeScopes = {
+      effective: boolean;
+      session: boolean | null;
+      workspace: boolean | null;
+      global: boolean;
+      scope: "session" | "workspace" | "global" | "default";
+      directory?: string;
+    };
+
     type ProgressClient = {
       list(input?: {
         sessionID?: string;
@@ -838,7 +960,11 @@ export default Plugin.define({
         scope: "global" | "project" | "session";
         id: string;
       }): Promise<{ ok: boolean; error?: string }>;
-      nudgeTelemetry(input: { sessionID: string; limit?: number }): Promise<{
+      nudgeTelemetry(input: {
+        sessionID: string;
+        limit?: number;
+        directory?: string;
+      }): Promise<{
         engine: "shared" | "legacy";
         mutedUntil: number;
         standing: { severity: string; source: string; text: string; at: number };
@@ -871,7 +997,14 @@ export default Plugin.define({
         logBytes: number;
         events: Array<Record<string, unknown>>;
         counts: Record<string, number>;
+        scopes: NudgeScopes;
       }>;
+      nudgeSetScope(input: {
+        sessionID: string;
+        directory?: string;
+        scope: "session" | "workspace" | "global";
+        value: boolean | null;
+      }): Promise<NudgeScopes>;
       nudgeMute(input: {
         sessionID: string;
         minutes?: number;
@@ -904,7 +1037,7 @@ export default Plugin.define({
       const session = ctx.sessions.current();
       if (!session) return;
       void rpcFor(session)
-        .nudgeTelemetry({ sessionID: session.id, limit: 20 })
+        .nudgeTelemetry({ sessionID: session.id, limit: 20, directory: session.directory })
         .then((view) => {
           let newest = 0;
           let fresh = 0;
@@ -1761,6 +1894,7 @@ export default Plugin.define({
                               }))
                             }
                             onDismiss={() => dismissAnimated(node())}
+                            onJump={() => jumpToOrigin(node().origin)}
                             leaving={leaving()[key] !== undefined}
                             leaveDelayMs={leaving()[key] ?? 0}
                           />
@@ -1789,6 +1923,7 @@ export default Plugin.define({
                                     onDismiss={() =>
                                       dismissKey(props.session, child.key, child.status ?? "")
                                     }
+                                    onJump={() => jumpToOrigin(child.origin)}
                                   />
                                 )}
                               </For>
@@ -2256,6 +2391,7 @@ export default Plugin.define({
                             onDismiss={() =>
                               dismissKey(props.session(), key, node().status ?? "")
                             }
+                            onJump={() => jumpToOrigin(node().origin)}
                           />
                           <div
                             style={{
@@ -2276,6 +2412,7 @@ export default Plugin.define({
                                     onDismiss={() =>
                                       dismissKey(props.session(), child.key, child.status ?? "")
                                     }
+                                    onJump={() => jumpToOrigin(child.origin)}
                                   />
                                 )}
                               </For>
@@ -3123,6 +3260,7 @@ export default Plugin.define({
             rpcFor(props.session()).nudgeTelemetry({
               sessionID: requested,
               limit: 60,
+              directory: props.session().directory,
             }),
             8000
           );
@@ -3139,6 +3277,59 @@ export default Plugin.define({
         } finally {
           refreshing = false;
         }
+      };
+
+      const scopes = () => telemetry()?.scopes;
+      const scopeValue = (scope: "session" | "workspace" | "global") =>
+        scope === "global"
+          ? scopes()?.global ?? true
+          : (scopes()?.[scope] ?? null);
+      const scopeLabel = (value: boolean | null | undefined) =>
+        value === true ? "On" : value === false ? "Off" : "Inherit";
+
+      const setScope = async (
+        scope: "session" | "workspace" | "global",
+        value: boolean | null
+      ) => {
+        if (busy()) return;
+        setBusy(true);
+        try {
+          const next = await withTimeout(
+            rpcFor(props.session()).nudgeSetScope({
+              sessionID: props.sessionID(),
+              directory: props.session().directory,
+              scope,
+              value,
+            }),
+            8000
+          );
+          setTelemetry((prev) => (prev ? { ...prev, scopes: next } : prev));
+          ctx.toast.show({
+            title: next.effective ? "Automatic nudges on" : "Automatic nudges off",
+            description: `${scope} scope ${value === null ? "inherits" : value ? "on" : "off"} · effective ${next.scope}.`,
+            variant: "success",
+          });
+          await refresh();
+        } catch (failure) {
+          setError(String(failure));
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const cycleScope = (scope: "session" | "workspace" | "global") => {
+        const current = scopeValue(scope);
+        // Session/workspace cycle Inherit → On → Off → Inherit. Global is a
+        // plain On/Off toggle (null is its default, which is On).
+        const next =
+          scope === "global"
+            ? current !== true
+            : current === null
+              ? true
+              : current
+                ? false
+                : null;
+        void setScope(scope, next);
       };
 
       createEffect(() => {
@@ -3179,18 +3370,27 @@ export default Plugin.define({
       const sessionState = () => {
         const view = telemetry();
         if (!view) return [];
-        if (view.engine === "legacy") {
-          return [
-            {
-              label: "legacy engine",
-              color: "#94a3b8",
-              title:
-                "nudgeEngine: legacy is an explicit opt-in; set shared (or remove the option) to use the shared gate",
-            },
-          ];
-        }
         const now = Date.now();
         const chips: Array<{ label: string; color: string; title: string }> = [];
+        const scope = view.scopes;
+        if (scope) {
+          chips.push({
+            label: `nudges ${scope.effective ? "on" : "off"} • ${scope.scope}`,
+            color: scope.effective ? "#34d399" : "#f87171",
+            title: scope.effective
+              ? `Automatic nudges are on; decided by the ${scope.scope} scope. Precedence: session > workspace > global > default on.`
+              : `All automatic model-facing nudges are paused for this session (decided by the ${scope.scope} scope), including block-level reminders. Test nudge, the agent nudge tool, and progress writes still work.`,
+          });
+        }
+        if (view.engine === "legacy") {
+          chips.push({
+            label: "legacy engine",
+            color: "#94a3b8",
+            title:
+              "nudgeEngine: legacy is an explicit opt-in; set shared (or remove the option) to use the shared gate",
+          });
+          return chips;
+        }
         if (view.mutedUntil > now) {
           chips.push({
             label: `muted • ${shortDuration(view.mutedUntil - now)} remaining`,
@@ -3486,6 +3686,58 @@ export default Plugin.define({
               style={sidebarHeaderButtonStyle}
             >
               Purge
+            </button>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              "flex-wrap": "wrap",
+              "align-items": "center",
+              gap: "4px",
+              "flex": "0 0 auto",
+            }}
+            title={
+              "Automatic nudge precedence: session > workspace > global > default on. " +
+              "Turning nudges off pauses every automatic model-facing reminder, including " +
+              "block-level escalations. Test nudge, the agent nudge tool, and progress writes still work."
+            }
+          >
+            <span style={{ "font-size": "10px", opacity: "0.5", "white-space": "nowrap" }}>
+              nudges
+            </span>
+            <button
+              type="button"
+              class="progress-pill-button"
+              disabled={busy()}
+              style={sidebarHeaderButtonStyle}
+              title="Session scope overrides workspace and global. Click cycles Inherit → On → Off → Inherit."
+              onClick={() => cycleScope("session")}
+            >
+              Session: {scopeLabel(scopes()?.session)}
+            </button>
+            <button
+              type="button"
+              class="progress-pill-button"
+              disabled={busy()}
+              style={sidebarHeaderButtonStyle}
+              title={
+                `Workspace scope for ${scopes()?.directory ?? "this workspace"} overrides global. ` +
+                "Click cycles Inherit → On → Off → Inherit."
+              }
+              onClick={() => cycleScope("workspace")}
+            >
+              Workspace: {scopeLabel(scopes()?.workspace)}
+            </button>
+            <button
+              type="button"
+              class="progress-pill-button"
+              disabled={busy()}
+              style={sidebarHeaderButtonStyle}
+              title="Global scope applies everywhere unless a session or workspace overrides it. Click toggles On/Off."
+              onClick={() => cycleScope("global")}
+            >
+              Global: {scopes()?.global === false ? "Off" : "On"}
             </button>
           </div>
 
@@ -3922,32 +4174,53 @@ export default Plugin.define({
       run: () => void switchTreeTheme(),
     }));
 
-    // Launcher for the desktop sidebar's New tab page and + menu, alongside
-    // Review / Browser / Terminal / Open file. `opened` follows this tab's own
-    // state so the launcher stays listed while some other side tab is open.
-    ctx.add(MenuItem, {
-      menu: "session.panel",
-      // Keep this id distinct from the Panel id. The launcher is a separate
-      // registry entry, and an explicit `opened: false` keeps it in the New
-      // tab page even while the Progress tab itself is open.
-      id: "progress-launcher",
+    const openProgressPanel = () => {
+      const current = ctx.sessions.current();
+      if (!current) return;
+      if (layoutMode() !== "sidebar") {
+        swapLayout();
+        return;
+      }
+      ctx.layout.open(sidebarPanelKey, current, {
+        tab: "select",
+        background: true,
+      });
+    };
+    const progressPanelOpened = () => {
+      const current = ctx.sessions.current();
+      return !!current && ctx.layout.state(sidebarPanelKey, current) !== "closed";
+    };
+
+    // The launcher page lists this package's own tile, so Progress groups with
+    // the rest of our panels instead of the host's built-ins.
+    ctx.add(LauncherTiles, (): LauncherTile => ({
+      id: "progress",
       title: "Progress",
+      description: "Task tree and notes",
       icon: "checklist",
       order: 20,
-      description: "Task tree and notes",
-      opened: false,
-      run: () => {
-        const current = ctx.sessions.current();
-        if (!current) return;
-        if (layoutMode() !== "sidebar") {
-          swapLayout();
-          return;
-        }
-        ctx.layout.open(sidebarPanelKey, current, {
-          tab: "select",
-          background: true,
-        });
-      },
+      opened: progressPanelOpened(),
+      run: openProgressPanel,
+    }));
+
+    // Launcher for the desktop sidebar's New tab page and + menu, alongside
+    // Review / Browser / Terminal / Open file. Withdrawn while the Launcher page
+    // owns the New tab view, which lists the tile above instead. The launcher is
+    // a separate registry entry, so its id stays distinct from the Panel id.
+    ctx.add(MenuItem, (): MenuItem | undefined => {
+      if (ctx.list(LauncherOwner).some((owner) => owner.ownsNewTab)) return undefined;
+      return {
+        menu: "session.panel",
+        id: "progress-launcher",
+        title: "Progress",
+        icon: "checklist",
+        order: 20,
+        description: "Task tree and notes",
+        // Explicit false keeps the row in the host's New tab page even while
+        // the Progress tab itself is open; the tile above draws the dot.
+        opened: false,
+        run: openProgressPanel,
+      };
     });
 
     // Sidebar launcher for the Nudges tab. Listed on the New tab page beside

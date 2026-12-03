@@ -2,22 +2,23 @@
 
 # Nudges — Rune variant
 
-The Luau side of `packages/nudge-opencode`: the shared nudge gate's telemetry for the session
-in front — its state as chips, the counts the gate keeps, and the recent decisions, newest
-first. Plugin id **`jakedowns-nudges`**, contract `1.0`.
+The Rune side of `packages/nudge-opencode`: the shared nudge gate's telemetry for the
+session in front — its state as chips, the counts the gate keeps, and the recent decisions,
+newest first. Plugin id **`jakedowns-nudges`**, contract `1.15`.
 
 Rune does not load the Electron `gui-experimental` bundle, so this folder is a second,
 read-only implementation of `src/gui.tsx`. Both halves read the same server RPC:
 
-```luau
-Server:RpcAsync("opencode-nudge", "nudgeTelemetry", { sessionID = sessionId, limit = 60 })
+```js
+await Server.RpcAsync("opencode-nudge", "nudgeTelemetry", { sessionID: sessionId, limit: 60 });
 ```
 
 The RPC contract is `src/rpc.ts`; the panel mirrors its fields and keeps the Electron panel's
 order: header, state chips, health counts, usage, the standing reminder, then the recent rows.
 
-`plugin.toml` declares contract `1.0` like its siblings, but `Server:RpcAsync` arrived in
-contract `1.15`, so this half needs a current Rune build even though it targets 1.0.
+`init.js` is the PsychoScript (JavaScript) plugin Rune loads; `init.luau` is the pre-port
+source kept for reference and is not executed. `Server.RpcAsync` arrived in contract `1.15`,
+so this half needs a current Rune build.
 
 ## Install
 
@@ -58,7 +59,7 @@ Rune asks to enable it once; `Settings › Extensions › Plugins` has Reload.
 | Where | What |
 | --- | --- |
 | Palette / `mod+shift+n` | *Nudges: open the gate telemetry* toggles the panel |
-| Session + / New tab view | *Nudges* row (`session.panel`, order 140) |
+| Session + / New tab view | *Nudges* card, from the panel's own launcher (`launcher` defaults to true; there is no `session.panel` menu item) |
 
 ## What the Electron panel shows that this leaves out
 
@@ -67,8 +68,9 @@ Rune asks to enable it once; `Settings › Extensions › Plugins` has Reload.
   gate state or delete the log. This variant is a read-only view; use the Electron panel or
   the `nudge` tool for those.
 - **The Launcher handoff.** Desktop withdraws its own `session.panel` row while
-  `@jakedowns/opencode-launcher-panel` owns the New tab view, through a registry. Rune has no
-  equivalent registry to read, so the menu row is always listed.
+  `@jakedowns/opencode-launcher-panel` owns the New tab view, through a registry. This variant has
+  no menu row to withdraw — the panel's launcher is the only entry — and Rune has no equivalent
+  registry to read.
 - **The live badge.** Desktop polls for a badge on its tab with a 15 s timer and shows an amber
   dot. Here the same count lives in the tab title and a header chip, and resets on
   `onFocus`; there is no separate navigation badge.

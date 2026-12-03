@@ -1,7 +1,7 @@
 # AGENTS.md — opencode-helpers
 
 One repo, two desktop plugin runtimes: the Electron **OpenCode** desktop (`src/`, TS + Solid)
-and **Rune**, the Rust app (`rune/`, Luau). Plus three helper packages published to npm.
+and **Rune**, the Rust app (`rune/`, CommonJS JavaScript via PsychoScript). Plus three helper packages published to npm.
 
 ## Commands
 
@@ -66,23 +66,58 @@ local copy once `npm install` has run.
 
 ## Rune variants
 
-Rune does **not** load `gui-experimental` at all ([opencode-rune#1633]); its plugins are Luau
-folders. A package that ships both keeps the Rune half in `rune/`:
+Rune does **not** load `gui-experimental` at all ([opencode-rune#1633]); its plugins are folders
+of CommonJS JavaScript ("PsychoScript") plus a `plugin.toml`. App `dev-528` / CLI `dev-1391`
+dropped the Luau host entirely — `init.luau` no longer loads, and the `.luau` files that remain
+are pre-port reference only. Porting guide: `docs/rune-psychoscript.md`. Contract-1.15 API, type
+stubs and shipped JS examples: `docs/psychoscript/`.
 
 ```sh
 sh scripts/install-rune.sh [pkg ...]   # copies rune/ into ~/Library/Application Support/rune-opencode/plugins/<id>
 ```
 
+- `rune/` holds `plugin.toml` (`contract = "1.15"`), `init.js` (window half,
+  `module.exports = plugin.defineWindow((ctx) => { … })`), an optional `app.js`, and local modules.
+  `require("./x")` is extensionless; `@opencode/plugin`, `@opencode/ui` and `@rune/signal` come from the host.
 - Ids come from `rune/plugin.toml` and must **not** collide with a built-in (`review`, `terminal`,
-  `file`, …). Ours are `jakedowns-*`.
+  `file`, …). Ours are `jakedowns-*`, and the id often differs from the package name
+  (`review-panel` → `jakedowns-inbox`, `session-inspector` → `jakedowns-capabilities`).
 - Rune asks to enable each plugin and remembers the files' SHA-256, so every edit asks again.
-  `opencode-desktop --plugin-index` shows what loaded and what it contributed.
-- Check with `luau-compile --binary <file>`; `luau-analyze --mode=strict` works only on modules
-  that avoid host globals (`ui.*`, `require("@opencode/*")`). The host's types live in the
-  opencode-rune repo (`plugins/opencode.d.luau`), not here.
+  Check loading without opening the UI:
+  `"/Applications/OpenCode (Rune).app/Contents/MacOS/opencode-desktop" --plugin-index` —
+  `Waiting for your OK` is healthy; `Failed` with `the script has no init.js` means that plugin
+  is still Luau.
+- Typecheck with `node node_modules/typescript/lib/tsc.js` (the `.bin/tsc` shim is broken here):
+  `allowJs`, `checkJs`, `strict`, `skipLibCheck`, `"lib": ["ES2022"]`, `"types": []`, against
+  `docs/psychoscript/types/{plugin,ui}.d.ts` + `opencode.d.ts`.
 - Add `"rune"` to the package's `package.json` `files` array.
-- The API map, per-package status and the host gaps (no `Theme:Set`, no panel-menu listing, no
-  `Http` redirect control, no `file:` images) are in `docs/rune-variants.md`.
+- `docs/rune-variants.md` keeps the Luau-era API map and host gaps; its syntax and contract claims
+  are historical — defer to `docs/rune-psychoscript.md`.
+
+## Package commit sweep
+
+Trigger: the user says **"do a package commit sweep"** (or "commit sweep", "sweep the packages").
+Then run this flow; do not improvise a single mega-commit.
+
+1. **Sweep.** `git status --porcelain` + `git diff --stat`, then bucket every dirty path by
+   package: `packages/<pkg>/…` → that package, `docs/`, `scripts/`, root `README.md`,
+   `package.json`, `package-lock.json`, `.gitignore` → repo-level (crosses boundaries).
+2. **Grill.** Before committing anything, ask the user what to **skip** and what to **include** —
+   per package, not in aggregate. Call out anything suspicious: large `dist/` bundles, files that
+   look unrelated to the package's state, deleted files, `.dev/` or other runtime state, and any
+   package where the change set mixes unrelated work. Wait for the answer; never sweep on a guess.
+3. **Commit per package.** One commit per package, message scoped
+   `<type>(<slug>): …` where `<slug>` is the package directory name without `opencode-`/`-panel`
+   padding (`progress-tool`, `media-panel`, `nudge-core`, …). Stage only that package's paths
+   (`git add -A -- packages/<pkg>`), verify with `git diff --cached --name-only` that **no path
+   outside the package** is staged, then commit.
+4. **Keep boundaries.** Do not mix two packages in one commit, and do not fold repo-level files
+   into a package commit. Repo-level changes get their own `chore(repo):` commit — and only after
+   the user confirms, since a root `package.json`/lockfile edit usually belongs with the package
+   bump that caused it; in that case ask which commit it should ride in.
+
+Tracked-but-gitignored bundles (`dist/gui-experimental.cjs`, `dist/tui.js`) need `git add -f`;
+see *Electron GUI plugins* above. Report the resulting commit list per package when done.
 
 ## Releasing
 

@@ -2,6 +2,8 @@
 
 # @jakedowns/opencode-nudge
 
+<p><a href="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/nudge-opencode/nudges.png"><img src="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/nudge-opencode/nudges.png" width="420" alt="Nudges panel showing fires, gate decisions and recent events"></a><br><sub>Mock session data, rendered from the real desktop panel.</sub></p>
+
 Shared host adapter for the nudge engine.
 
 **Phase 2a (done):** `createNudgeAdapter(host, options)`

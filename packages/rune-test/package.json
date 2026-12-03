@@ -3,12 +3,13 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Rune test bench for OpenCode Desktop: run Luau snippets in a side panel, and poke Rune's terminal, file and diff surfaces.",
+  "description": "Rune test bench for OpenCode Desktop: run JavaScript demos in a side panel, and poke Rune's own surfaces.",
   "exports": {
     "./gui-experimental": "./dist/gui-experimental.cjs"
   },
   "files": [
-    "dist"
+    "dist",
+    "rune"
   ],
   "scripts": {
     "build": "vite build",

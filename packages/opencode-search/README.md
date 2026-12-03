@@ -2,6 +2,8 @@
 
 # opencode-search
 
+<p><a href="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/opencode-search/search.png"><img src="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/opencode-search/search.png" width="520" alt="Search messages dialog with matching sessions"></a><br><sub>Mock session data, rendered from the real desktop panel.</sub></p>
+
 Find a past session by what was said in it, from the OpenCode TUI.
 
 ```

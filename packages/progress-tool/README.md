@@ -2,6 +2,8 @@
 
 # Progress Tool — live task trees for OpenCode (TUI + desktop/web)
 
+<p><a href="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/progress-tool/progress.png"><img src="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/progress-tool/progress.png" width="420" alt="Progress panel showing a live task tree beside a mock session"></a><br><sub>Mock session data, rendered from the real desktop panel.</sub></p>
+
 [![plugin version](https://img.shields.io/npm/v/@jakedowns/progress-tool-opencode-plugin?style=flat-square&logo=npm&label=plugin)](https://www.npmjs.com/package/@jakedowns/progress-tool-opencode-plugin)
 [![plugin downloads](https://img.shields.io/npm/dm/@jakedowns/progress-tool-opencode-plugin?style=flat-square&label=downloads%2Fmo)](https://www.npmjs.com/package/@jakedowns/progress-tool-opencode-plugin)
 [![mcp version](https://img.shields.io/npm/v/@jakedowns/progress-tool-mcp?style=flat-square&logo=npm&label=mcp)](https://www.npmjs.com/package/@jakedowns/progress-tool-mcp)
@@ -189,6 +191,12 @@ files, presets, and semantics.
   `treeTheme` plus `barStyle` in the OpenCode config that declares the plugin.
   Expanded child rows use the same `└─` branch prefix as the TUI, placed before
   the status dot.
+- **Jump back to chat (desktop):** each agent progress write records the user
+  prompt that started the turn (assistant/tool-call ids are not timeline jump
+  targets). Rows with a target show a `↩` button; clicking it focuses the
+  author's session (including a subagent's) and scrolls the conversation to that
+  prompt. Relay and MCP writes inherit the same target from a per-session
+  sidecar, so long-running commands are jumpable too.
 - **Nudges panel (desktop):** the sidebar's New tab page lists **Nudges** next
   to Progress. It opens a live tab with the active engine (`shared` by default,
   `legacy` when opted in), the standing reminder text, mute state with a
@@ -197,7 +205,15 @@ files, presets, and semantics.
   gate rejections, clears, touches, and legacy suppressions. Each row is tagged
   `[in]` (an agent wrote progress or used the nudge tool) or `[out]` (a reminder
   aimed at the agent); child-session traffic also carries a `[sub]` tag with
-  the subagent's name. State chips above the log show the live gate:
+  the subagent's name. Three compact scope controls (**Session**, **Workspace**,
+  **Global**) persist a nudge scope resolved narrowest-first: session > workspace > global > default
+  on. Session and workspace cycle Inherit → On → Off; global toggles On/Off, and
+  the effective chip reads e.g. `[nudges off · workspace]`. Turning nudges off
+  pauses every automatic model-facing reminder — stale/strict, wall-clock, idle,
+  relay hints, custom rules, say nudges, and block-level escalations — and
+  removes any standing reminder for affected sessions. Test nudge, the agent
+  nudge tool, and progress writes still work. State chips above the log show the
+  live gate:
   `[muted • 3m remaining]`, `[nudged • 2m ago]`, `[grace say • 7m left]`,
   `[grace progress.tree • 7m left]`, `[gap • 40s left]`, `[capped • 2/2]`, or
   `[listening]`. Grace is split per gated producer, and its hover shows how many

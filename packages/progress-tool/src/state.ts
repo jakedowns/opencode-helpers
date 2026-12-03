@@ -8,13 +8,75 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ProgressEntry, ProgressState, SayNote, SayNoteKind } from "./types.js";
+import type {
+  ProgressEntry,
+  ProgressOrigin,
+  ProgressState,
+  SayNote,
+  SayNoteKind,
+} from "./types.js";
+import {
+  forgetAllSessionNudgeScopes,
+  forgetSessionNudgeScopes,
+} from "./nudge-scopes.js";
 
 export function stateFilePath(): string {
   return (
     process.env.PROGRESS_STATE_PATH ||
     path.join(process.env.HOME || process.env.USERPROFILE || os.tmpdir(), ".opencode-progress-state.json")
   );
+}
+
+/**
+ * Per-session chat-origin sidecar.
+ *
+ * The server plugin sees each user prompt (and its message id) long before a
+ * writer runs, but the MCP server and relay are separate processes. They read
+ * this small file to stamp a progress entry with the prompt that produced it,
+ * so the desktop view can jump back to that turn. One file per session keeps
+ * writes lock-free.
+ */
+export function promptOriginDirPath(): string {
+  return process.env.PROGRESS_ORIGIN_DIR || `${stateFilePath()}.origins`;
+}
+
+export function promptOriginFilePath(sessionID: string): string {
+  const safe = String(sessionID || "").replace(/[^a-zA-Z0-9_-]/g, "_");
+  return path.join(promptOriginDirPath(), `${safe}.json`);
+}
+
+/** Remember the user prompt that is currently driving a session. */
+export function writePromptOrigin(sessionID: string, messageId: string): void {
+  if (!sessionID || !messageId) return;
+  try {
+    const file = promptOriginFilePath(sessionID);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    const origin: ProgressOrigin = { sessionId: sessionID, messageId, at: Date.now() };
+    fs.writeFileSync(tmp, JSON.stringify(origin));
+    fs.renameSync(tmp, file);
+  } catch {
+    // Best-effort: a missing origin only means the row has no jump button.
+  }
+}
+
+/** The last prompt recorded for a session, when the sidecar exists. */
+export function readPromptOrigin(sessionID: string): ProgressOrigin | null {
+  if (!sessionID) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(promptOriginFilePath(sessionID), "utf8")) as {
+      messageId?: unknown;
+      at?: unknown;
+    };
+    if (!parsed || typeof parsed.messageId !== "string" || !parsed.messageId) return null;
+    return {
+      sessionId: sessionID,
+      messageId: parsed.messageId,
+      at: typeof parsed.at === "number" ? parsed.at : undefined,
+    };
+  } catch {
+    return null;
+  }
 }
 
 const stateSafetyCache = new Map<string, { mtimeMs: number; size: number }>();
@@ -623,6 +685,12 @@ export function hardDeleteSession(sessionID: string): { removed: number; freedBy
   });
   if (result) {
     removeSessionLinks(sessionID);
+    forgetSessionNudgeScopes(sessionID);
+    try {
+      fs.unlinkSync(promptOriginFilePath(sessionID));
+    } catch {
+      // No sidecar for this session.
+    }
     if (result.removed > 0) {
       console.log(
         `[opencode-progress] hard-deleted ${removed} entries session=${sessionID} freed=${result.freedBytes}B`
@@ -651,6 +719,12 @@ export function hardDeleteAll(): { removed: number; freedBytes: number } {
   });
   if (result) {
     removeSessionLinks();
+    forgetAllSessionNudgeScopes();
+    try {
+      fs.rmSync(promptOriginDirPath(), { recursive: true, force: true });
+    } catch {
+      // Best-effort.
+    }
     if (result.removed > 0) {
       console.log(`[opencode-progress] hard-cleared store: ${removed} entries freed=${result.freedBytes}B`);
     }

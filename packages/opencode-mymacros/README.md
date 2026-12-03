@@ -2,6 +2,8 @@
 
 # opencode-mymacros
 
+<p><a href="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/opencode-mymacros/macros.png"><img src="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/opencode-mymacros/macros.png" width="420" alt="Macros panel listing slash macros"></a><br><sub>Mock session data, rendered from the real desktop panel.</sub></p>
+
 Your own `/slash` and palette commands, defined once and reused everywhere.
 
 A macro is three things: a slash name (`grill`), a palette title (`grill me`),

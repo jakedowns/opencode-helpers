@@ -80,6 +80,41 @@ test('native writer upserts one entry with optional progress and subagent tags',
   }
 });
 
+test('origin is set on agent writes, kept by plain updates, and cleared explicitly', () => {
+  const state = tempState();
+  try {
+    upsertNativeProgress([
+      {
+        id: 'task',
+        status: 'running',
+        title: 'Task',
+        sessionId: 'ses_c',
+        origin: { sessionId: 'ses_c', messageId: 'msg_prompt_a', at: 1 },
+      },
+    ]);
+    let entry = JSON.parse(fs.readFileSync(state.file, 'utf8')).entries['ses_c:task'];
+    assert.deepEqual(entry.origin, {
+      sessionId: 'ses_c',
+      messageId: 'msg_prompt_a',
+      at: 1,
+    });
+
+    // A write without origin (relay/MCP update) keeps the jump target.
+    upsertNativeProgress([{ id: 'task', status: 'running', progress: 0.3, sessionId: 'ses_c' }]);
+    entry = JSON.parse(fs.readFileSync(state.file, 'utf8')).entries['ses_c:task'];
+    assert.equal(entry.origin.messageId, 'msg_prompt_a');
+
+    // An explicit null clears it.
+    upsertNativeProgress([
+      { id: 'task', status: 'running', progress: 0.5, sessionId: 'ses_c', origin: null },
+    ]);
+    entry = JSON.parse(fs.readFileSync(state.file, 'utf8')).entries['ses_c:task'];
+    assert.equal(entry.origin, undefined);
+  } finally {
+    state.restore();
+  }
+});
+
 test('done normalizes progress to 1 and a restart clears the fraction', () => {
   const state = tempState();
   try {

@@ -34,7 +34,12 @@ for pkg in $list; do
     continue
   fi
   mkdir -p "$target/$id"
-  cp "$src"/plugin.toml "$src"/*.luau "$target/$id/"
+  # Rune 0.0.0-dev-1391+ runs PsychoScript (init.js); earlier builds ran Luau (init.luau).
+  # Copy whichever halves exist so this works across both.
+  cp "$src"/plugin.toml "$target/$id/"
+  for f in "$src"/*.luau "$src"/*.js; do
+    if [ -f "$f" ]; then cp "$f" "$target/$id/"; fi
+  done
   if [ -d "$src/locales" ]; then cp -R "$src/locales" "$target/$id/"; fi
   if [ -d "$src/icons" ]; then cp -R "$src/icons" "$target/$id/"; fi
   echo "installed $pkg -> $target/$id"

@@ -1,0 +1,6 @@
+#:schema ../../docs/psychoscript/plugin.schema.json
+id = "jakedowns-example-tree"
+name = "Example Tree"
+version = "0.1.0"
+contract = "1.15"
+description = "A nested expand/collapse tree built from ui.box, a signal and view.Handler"

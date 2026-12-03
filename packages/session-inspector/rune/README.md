@@ -2,8 +2,8 @@
 
 # Capabilities — Rune variant
 
-The Luau side of `packages/session-inspector`: a Rune plugin (id `jakedowns-capabilities`) that
-answers what the routed session can actually do — read `~/.ssh/id_rsa`, run `rm -rf build`, push a
+The Rune side of `packages/session-inspector`: a PsychoScript (contract 1.15) plugin (id
+`jakedowns-capabilities`) that answers what the routed session can actually do — read `~/.ssh/id_rsa`, run `rm -rf build`, push a
 branch — and which rule decides it. Rune does not load Electron `gui-experimental` bundles
 ([anomalyco/opencode-rune#1633](https://github.com/anomalyco/opencode-rune/issues/1633)), so this is
 a second implementation of the same panel, not a build of the first.
@@ -20,6 +20,9 @@ Copies this folder to `~/Library/Application Support/rune-opencode/plugins/jaked
 Rune asks to enable it once; `Settings › Extensions › Plugins` has Reload.
 
 Open it from the **+** menu of the side panel ("Capabilities"), or with `mod+shift+k`.
+
+Every main section starts collapsed. Click a section header to open it; opening one closes the
+previous one (an accordion). Pressing a row inside an open section does not collapse it.
 
 ## What it shows
 
@@ -50,7 +53,7 @@ agent.permissions ++ session.permissions      last match wins, no match = ask
   → policies tool.use "${action}:${resource}"  deny overrides the array
 ```
 
-`rules.luau` is a line-by-line port of `src/rules.ts` — `wildcardMatch` (including the `" *"`
+`rules.js` is a line-by-line port of `src/rules.ts` (`rules.luau` beside it is the pre-port version) — `wildcardMatch` (including the `" *"`
 quirk that makes `ls *` match bare `ls`), `lastMatch`, `attribute`, `decide`, `buildProbes`,
 `verdicts`, `escalations`, `riskFlags`, `ruleRows` — and keeps the TypeScript names in comments.
 
@@ -78,7 +81,8 @@ Fetches run **on open and every 20 s** from a `task.spawn` loop, never in a rend
   can take over the window.
 - **No launcher-tile registry.** The Electron half registers a `@jakedowns/opencode-launcher-panel.tiles`
   tile and withdraws its menu row when the Launcher owns the New tab view. Rune has no API that
-  enumerates the host's panel menu, so this variant always adds one `session.panel` row.
+  enumerates the host's panel menu, so this variant contributes no tile: its panel launcher is the
+  only New tab entry.
 - **Session-level rules are not read.** The Electron half calls `client.session.get` for the
   session's own `permissions`; this variant stays on the four endpoints above, so the rule array
   is agent rules only (`sessionRuleCount` is 0).

@@ -47,6 +47,24 @@ export interface ProgressEntry {
   subagentAgent?: string | null;
   /** Subagent session title, captured from `session.created`. */
   subagentName?: string | null;
+  /**
+   * Where the last agent update was reported, for jumping back into the chat.
+   * `messageId` is a **user prompt** id: the session timeline can seek to it
+   * (and load older history around it), while assistant/tool-call ids are not
+   * jump targets. `sessionId` is the author, which stays the child session
+   * for subagent work even after the entry is adopted under its parent.
+   */
+  origin?: ProgressOrigin | null;
+}
+
+/** A chat position a progress entry can jump back to. */
+export interface ProgressOrigin {
+  /** Session that reported the update. */
+  sessionId: string;
+  /** The user prompt message id to scroll to. */
+  messageId: string;
+  /** When the origin was captured, in epoch ms. */
+  at?: number;
 }
 
 export type SayNoteKind = "intent" | "update" | "blocked" | "question";

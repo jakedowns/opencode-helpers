@@ -70,6 +70,52 @@ function resolveStatePath(explicit) {
   );
 }
 
+/**
+ * Sidecar written by the server plugin for every user prompt: the prompt's
+ * message id, which is the only kind of chat position the timeline can seek
+ * to. Writers that run outside the plugin process (this store and the relay)
+ * read it when they create an entry.
+ */
+function resolveOriginDir() {
+  return (
+    process.env.PROGRESS_ORIGIN_DIR ||
+    `${resolveStatePath()}.origins`
+  );
+}
+
+function readPromptOrigin(sessionId) {
+  if (!sessionId) return null;
+  try {
+    const safe = String(sessionId).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const parsed = JSON.parse(
+      fs.readFileSync(path.join(resolveOriginDir(), `${safe}.json`), 'utf8')
+    );
+    if (!parsed || typeof parsed.messageId !== 'string' || !parsed.messageId) return null;
+    return {
+      sessionId: typeof parsed.sessionId === 'string' && parsed.sessionId
+        ? parsed.sessionId
+        : String(sessionId),
+      messageId: parsed.messageId,
+      ...(typeof parsed.at === 'number' ? { at: parsed.at } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Keep only the fields the desktop view can use. */
+function normalizeOrigin(value) {
+  if (!value || typeof value !== 'object') return null;
+  const messageId = typeof value.messageId === 'string' ? value.messageId.trim() : '';
+  if (!messageId) return null;
+  const sessionId = typeof value.sessionId === 'string' ? value.sessionId.trim() : '';
+  return {
+    ...(sessionId ? { sessionId } : {}),
+    messageId,
+    ...(typeof value.at === 'number' ? { at: value.at } : {}),
+  };
+}
+
 const DEFAULT_STATE_FILE = resolveStatePath();
 
 /**
@@ -532,6 +578,15 @@ function applyUpsert(state, input, now) {
   const fromRelay = input.source === 'relay';
 
   const prev = state.entries[key] || null;
+  // The chat position this entry last came from. An explicit origin wins;
+  // otherwise keep the stored one, and on first sight fall back to the prompt
+  // sidecar. Relay telemetry never moves an existing target.
+  const explicitOrigin =
+    input.origin !== undefined ? normalizeOrigin(input.origin) : undefined;
+  const origin =
+    explicitOrigin !== undefined
+      ? explicitOrigin
+      : normalizeOrigin(prev?.origin) ?? readPromptOrigin(rawSessionId);
   const status = input.status !== undefined ? input.status : prev?.status || 'running';
 
   const wasTerminal = prev?.status === 'done' || prev?.status === 'error';
@@ -575,6 +630,13 @@ function applyUpsert(state, input, now) {
         ? now
         : prev.statusUpdatedAt || prev.updatedAt || now,
   };
+  if (origin) {
+    if (!origin.sessionId && rawSessionId) origin.sessionId = String(rawSessionId);
+    if (origin.sessionId) entry.origin = origin;
+    else delete entry.origin;
+  } else {
+    delete entry.origin;
+  }
   delete entry.source;
   // Origin marker for the optional Markdown mirror. Only entries the relay
   // itself creates are tagged, so an agent task that a relay later drives

@@ -1,0 +1,11 @@
+id = "jakedowns-agentbook"
+name = "Agentbook"
+version = "0.1.0"
+contract = "1.15"
+description = "This session's agentbook thread, its latest page, and the promote/page/group actions; sign-in falls back to a pasted cookie where the host follows redirects"
+
+[[stores]]
+name = "cookie"
+
+[[stores]]
+name = "threads"

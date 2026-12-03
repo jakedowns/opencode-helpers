@@ -7,8 +7,8 @@ package: twelve curated palettes from the Electron half (`src/palettes.ts`), eac
 Rune's nine seed colours and published with `AddTheme`.
 
 - **Plugin id:** `jakedowns-themes`
-- **Contract:** `1.0`
-- **Entry:** `init.luau`, palettes in `palettes.luau`
+- **Contract:** `1.15` (PsychoScript, the JS engine in Rune `0.0.0-dev-528+`)
+- **Entry:** `init.js`, palettes in `palettes.js`
 
 ## Install
 
@@ -28,19 +28,19 @@ Rune's `Theme` service is **read-only**:
 
 | Member | What it gives |
 |---|---|
-| `:Current()` | the theme in use, `{ id, name, scheme }` |
-| `:IsDark()` | whether the dark scheme is active |
-| `:Resolve(color)` | a token as `#RRGGBBAA` |
-| `:Font(family)` | a font family name |
+| `Current()` | the theme in use, `{ id, name, scheme }` |
+| `IsDark()` | whether the dark scheme is active |
+| `Resolve(color)` | a token as `#RRGGBBAA` |
+| `Font(family)` | a font family name |
 | `.Changed` | fires when the theme or scheme changes |
 
-There is **no `Theme:Set`**, no `Theme:Select`, no preference write. A Rune plugin cannot make
+There is **no `Theme.Set`**, no `Theme.Select`, no preference write. A Rune plugin cannot make
 another theme active, so this variant does not try: the panel is a gallery, not a switcher.
 
-What a plugin *can* do is `ctx:AddTheme(spec)`. That contributes a theme to the host's list,
+What a plugin *can* do is `ctx.AddTheme(spec)`. That contributes a theme to the host's list,
 where it shows as `jakedowns-themes:<id>` and the **user** picks it in **Settings › Appearance**.
 The panel says so in its own words at the top. Its **Open Settings › Appearance** button calls
-`Layout:OpenSettings("appearance")`.
+`Layout.OpenSettings("appearance")`.
 
 > Caveat: the spec types `OpenSettings(pageId)` as a plugin page id or the top
 > (`HostSettingsPage` is only `general` | `servers`). If the host does not know
@@ -49,7 +49,7 @@ The panel says so in its own words at the top. Its **Open Settings › Appearanc
 
 ## What it adds
 
-- **Twelve themes**, published once at setup with `ctx:AddTheme`:
+- **Twelve themes**, published once at setup with `ctx.AddTheme`:
 
   | id | name | look |
   |---|---|---|
@@ -73,7 +73,7 @@ The panel says so in its own words at the top. Its **Open Settings › Appearanc
 
 - **Themes panel** (side region, 360 pt): the theme in use, a seed legend, then one card per
   theme with its `jakedowns-themes:<id>` key and two rows of nine swatches — `ui.box` with
-  `fill = ui.hex(seed)` — one row for the dark variant and one for the light. A button at the
+  `fill: ui.hex(seed)` — one row for the dark variant and one for the light. A button at the
   top and the bottom opens Settings.
 
 ## Seeds, not CSS variables
@@ -105,28 +105,43 @@ this variant does not use them, so a theme stays one table of nine colours per s
 ~~~text
 rune/
   plugin.toml    id, name, version, contract
-  init.luau      AddTheme per palette, themes command, gallery panel
-  palettes.luau  the twelve palettes as { id, name, dark = Seeds, light = Seeds }
+  init.js        AddTheme per palette, themes command, gallery panel
+  palettes.js    the twelve palettes as [{ id, name, dark: Seeds, light: Seeds }]
   README.md      this file
+
+`init.luau` and `palettes.luau` are kept beside the JS as the Luau-era reference; Rune no
+longer loads them.
 ~~~
 
 ## Verification
 
 ~~~sh
 cd packages/theme-picker/rune
-luau-compile init.luau      # exit 0
-luau-compile palettes.luau  # exit 0
-luau-analyze --mode=strict palettes.luau   # exit 0
+node --check init.js       # exit 0
+node --check palettes.js   # exit 0
 ~~~
 
-`luau-analyze` on `init.luau` reports the same `Unknown require` / `Unknown type 'ui.Node'`
-diagnostics the other Rune plugins here do: the analyzer has no stubs for `@opencode/plugin`
-or `@opencode/ui`. The file compiles cleanly, and the Rune loader resolves both.
+`node --check` is syntax only (the plugin runs in PsychoScript, not Node). To see the host load
+it, run the folder as a dev plugin, which needs no trust prompt:
+
+~~~sh
+B="/Applications/OpenCode (Rune).app/Contents/MacOS/opencode-desktop"
+"$B" --plugin-dir packages/theme-picker/rune --plugin-index | grep -A2 jakedowns-themes
+~~~
+
+~~~text
+plugin index: plugin: jakedowns-themes 1.0.0 (contract 1.15, Dev, On) from packages/theme-picker/rune
+plugin index: panel: jakedowns-themes.themes Themes
+plugin index: command: jakedowns-themes.themes Themes: gallery [mod+alt+t] section Some(General)
+~~~
+
+An installed copy (`scripts/install-rune.sh`) reports `Waiting for your OK` until the app's
+*Enable plugin* prompt is answered; its files' SHA-256 change with every edit, so it asks again.
 
 ## Gaps
 
 - **No switching**, by design and by API. The panel's "current theme" line is read from
-  `Theme:Current()`; the pick itself is the host's.
+  `Theme.Current()`; the pick itself is the host's.
 - **A theme needs both schemes.** `ThemeSpec` has non-optional `light` and `dark` variants, so
   every chosen palette is one that `src/palettes.ts` ships in both. Dark-only palettes there
   (aura, ayu, night owl, Catppuccin Frappé/Macchiato) are left out rather than inventing a

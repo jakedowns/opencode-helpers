@@ -8,7 +8,8 @@
     "./gui-experimental": "./dist/gui-experimental.cjs"
   },
   "files": [
-    "dist"
+    "dist",
+    "rune"
   ],
   "scripts": {
     "build": "vite build",

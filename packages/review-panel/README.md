@@ -2,6 +2,8 @@
 
 # Review panel for OpenCode Desktop
 
+<p><a href="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/review-panel/review.png"><img src="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/review-panel/review.png" width="420" alt="Review panel listing sessions with unread activity"></a><br><sub>Mock session data, rendered from the real desktop panel.</sub></p>
+
 A session-scoped **Review** panel beside the conversation: a compact inbox of the sessions with unread activity, newest first. Opening a session marks it read; a row can be kept unread or marked read from its hover actions.
 
 This is the **unread stack**, not the `session.inbox` message-delivery queue.

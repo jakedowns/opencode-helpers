@@ -9,3 +9,5 @@ dist/
 # progress-tool task-list mirror and per-project state mirror
 tasklist-*.md
 .progress/
+# session-inspector's generated "View summary" reports
+.opencode/reports/

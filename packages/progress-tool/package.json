@@ -14,7 +14,8 @@
     "dist",
     "skills",
     "optional-skills",
-    "README.md"
+    "README.md",
+    "rune"
   ],
   "scripts": {
     "build": "sh scripts/build-gui.sh && node scripts/build-tui.mjs",

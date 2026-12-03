@@ -2,6 +2,8 @@
 
 # linux-piper-helper
 
+<p><a href="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/audio-tool/audio.png"><img src="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/audio-tool/audio.png" width="420" alt="Audio panel beside a mock session"></a><br><sub>Mock session data, rendered from the real desktop panel.</sub></p>
+
 A durable home for local text-to-speech. Nothing here is required by the OMI
 project; it exists so that audio replies survive a reboot and a fresh clone.
 

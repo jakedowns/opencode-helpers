@@ -1,5 +1,5 @@
 id = "jakedowns-search"
 name = "Message search"
 version = "1.0.0"
-contract = "1.0"
+contract = "1.15"
 description = "Find a past session by what was said in it, and open it at the matching message"

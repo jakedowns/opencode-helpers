@@ -43,6 +43,7 @@ export interface InspectorClient {
   readonly permission?: {
     readonly saved?: {
       list(input?: { projectID?: string }): Promise<unknown>;
+      remove?(input: { id: string }): Promise<unknown>;
     };
     readonly list?: (input: { sessionID: string }) => Promise<unknown>;
   };
@@ -80,6 +81,8 @@ export interface SessionRule {
   readonly rule: Rule;
   readonly origin: string;
   readonly path?: string;
+  /** Set on the saved approvals appended after the configured rules; the only rows that can be revoked. */
+  readonly savedID?: string;
   /** The same rule already appeared earlier in the array, which the merge does produce. */
   readonly duplicate: boolean;
 }
@@ -327,19 +330,27 @@ function duplicateFlags(rules: readonly Rule[]): boolean[] {
   });
 }
 
-function ruleRows(set: RuleSet): SessionRule[] {
-  const duplicates = duplicateFlags(set.configured);
-  return set.configured.map((rule, index) => {
+function ruleRows(set: RuleSet, saved: readonly SavedRow[]): SessionRule[] {
+  const configured = set.configured.map((rule, index) => {
     const fromSession = index >= set.configured.length - set.sessionRules;
     const place = fromSession ? { origin: "session" as const } : attribute(rule, set);
     return {
-      index,
       rule,
       origin: place.origin,
       ...(place.path ? { path: place.path } : {}),
-      duplicate: duplicates[index] === true,
     };
   });
+  // Saved approvals are appended after the configured rules, oldest first, which
+  // is the order the server replays them in. They are the rows a revoke button
+  // can act on; everything before them comes from config, policy or the session.
+  const approved = [...saved].reverse().map((row) => ({
+    rule: { action: row.action, resource: row.resource, effect: "allow" as const },
+    origin: "saved",
+    savedID: row.id,
+  }));
+  const rows = [...configured, ...approved];
+  const duplicates = duplicateFlags(rows.map((row) => row.rule));
+  return rows.map((row, index) => ({ index, ...row, duplicate: duplicates[index] === true }));
 }
 
 export async function loadInspection(source: InspectorSource, input: LoadInput): Promise<Inspection> {
@@ -403,7 +414,7 @@ export async function loadInspection(source: InspectorSource, input: LoadInput):
     agentID,
     agentMode: current?.mode ?? "unknown",
     sessionRuleCount: sessionRules.length,
-    rules: ruleRows(set),
+    rules: ruleRows(set, saved.rows),
     verdicts: mine,
     saved: saved.rows,
     subagents,
@@ -411,6 +422,13 @@ export async function loadInspection(source: InspectorSource, input: LoadInput):
     surface: saved.surface,
     notes,
   };
+}
+
+/** Removes one saved approval. Agent, config, policy and session rules have no remove route. */
+export async function revokeSaved(source: InspectorSource, id: string): Promise<void> {
+  const remove = source.client.permission?.saved?.remove;
+  if (!remove) throw new Error("This build exposes saved approvals read-only.");
+  await remove({ id });
 }
 
 /** `2m`, `3h`, `2d`: the same compact age the Review panel uses. */

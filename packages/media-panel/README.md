@@ -2,6 +2,8 @@
 
 # Media panel for OpenCode Desktop
 
+<p><a href="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/media-panel/media.png"><img src="https://raw.githubusercontent.com/jakedowns/opencode-helpers/master/screenshots/media-panel/media.png" width="420" alt="Media panel showing images, a video and links from a mock session"></a><br><sub>Mock session data, rendered from the real desktop panel.</sub></p>
+
 A **Media** panel beside the conversation, like the iOS app's thread media tab: images and videos, files, and links, newest first.
 
 - **Media**: image, video and audio attachments from the session — or from every session on the server. Audio is included deliberately and labelled "Audio" on its tile.
@@ -58,11 +60,22 @@ A file a message attached can be deleted later — pasted uploads and tool outpu
 
 ## Caching and scan cost
 
-- One scan per session, keyed by `MountedSession.key` and stored with the session's `time.updated`. Switching back while that stamp is unchanged returns the lists without a request.
+- One scan per session, keyed by `MountedSession.key` and stored with the session's `time.updated` **and** the number of messages the app has loaded. Both have to match for the cached lists to answer: the stamp alone can lag a message that has already arrived, which used to leave a new attachment out of the panel until a manual refresh.
 - When `time.updated` moves, the newest-first walk stops at the first message id already seen; only the new messages are parsed, then the older lists are merged and deduped. A stamp that moved backwards (revert) starts over.
 - Parsing is chunked at 100 messages per tick, yielding with `requestIdleCallback` and an 8 ms timer so a background window still makes progress. A session switch aborts the old scan.
 - The cache holds the last two sessions. Inline `data:` bytes are not copied just to fingerprint them, and files never carry a duplicate `data:` URL.
 - Refresh forces a full rescan. All media passes `pages: 1` to the loader: one page per session is enough for a gallery and keeps a twelve-session scan to twelve requests.
+
+## Long sessions
+
+A session with thousands of messages and hundreds of images must open without taking the window with it:
+
+- **Reading** walks pages of 200 messages, and the parser yields every 100 messages (`requestIdleCallback`, 8 ms timer), so a switch or a scroll is not blocked behind it.
+- **Checking files on disk** asks the host a few paths at a time (4), yielding between batches. Each answer is a directory listing on the server; firing a whole session's worth at once was enough to stall the window.
+- **The progress bar** sits under the header and says where the work is: `Reading messages 1,200`, `Checking files on disk 40 / 195`, `Scanning sessions 8 / 12`. It disappears when the scan is done, and it is only shown while something is running.
+- **An error boundary** wraps the panel: if a render throws, the panel shows the message in place and the conversation around it keeps running.
+
+Workers are not used for this: the cost is HTTP round trips and host IPC, not CPU, so chunked `setTimeout(0)` yields are what keep the window responsive.
 
 ## Opening, revealing and jumping
 

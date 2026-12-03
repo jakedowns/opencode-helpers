@@ -45,13 +45,33 @@ local function number(value: any): number
     return 0
 end
 
---- The hits in an answer's JSON (`{ results = { Hit } }`), skipping anything malformed.
+--- The method's output: the HTTP RPC endpoint wraps it as `{ output = ... }`, and a host
+--- may hand back `{ data = { output = ... } }` or the output alone.
+local function payload(json: any): any
+    if type(json) ~= "table" then
+        return json
+    end
+    if type(json.output) == "table" then
+        return json.output
+    end
+    if type(json.data) == "table" then
+        if type(json.data.output) == "table" then
+            return json.data.output
+        end
+        return json.data
+    end
+    return json
+end
+
+--- The hits in an answer's JSON (`{ results = { Hit } }`, possibly inside `{ output }`),
+--- skipping anything malformed.
 function search.decode(json: any): { Hit }
     local hits: { Hit } = {}
-    if type(json) ~= "table" then
+    local body = payload(json)
+    if type(body) ~= "table" then
         return hits
     end
-    local results = json.results
+    local results = body.results
     if type(results) ~= "table" then
         return hits
     end

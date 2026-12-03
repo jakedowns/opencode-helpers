@@ -597,6 +597,8 @@ export function collect(messages: readonly unknown[]): Collected {
 interface CacheEntry {
   /** The session's `time.updated` when it was scanned, the cheap last-modified stamp. */
   readonly updated: number | undefined;
+  /** The caller's other stamp, when it has one; equal updateds are not enough. */
+  readonly revision: number | undefined;
   /** The newest message id, so a one-page check can skip the parse entirely. */
   readonly head: string;
   /** Every message id already seen, the boundary an incremental walk stops at. */
@@ -631,6 +633,18 @@ export interface LoadOptions {
    * they are worth.
    */
   readonly pages?: number;
+  /**
+   * A second stamp for the same session, cheap and reactive: the number of
+   * messages the app has loaded. `updated` alone can lag an attachment that has
+   * already arrived, and the cache would answer with the older scan.
+   */
+  readonly revision?: number;
+  /**
+   * Called as the walk advances, once per page of messages. A long session is
+   * read over several round trips; this is what lets the panel show where it is
+   * instead of a still frame that looks frozen.
+   */
+  readonly onProgress?: (progress: { page: number; messages: number; done: boolean }) => void;
 }
 
 function idOf(value: unknown): string | undefined {
@@ -731,7 +745,13 @@ export async function loadMessages(client: MessageClient, sessionID: string, opt
     options.updated < stored.updated;
   const cached = force || reverted ? undefined : stored;
 
-  if (cached && options.updated !== undefined && cached.updated !== undefined && options.updated === cached.updated) {
+  if (
+    cached &&
+    cached.revision === options.revision &&
+    options.updated !== undefined &&
+    cached.updated !== undefined &&
+    options.updated === cached.updated
+  ) {
     cached.at = Date.now();
     return cached.data;
   }
@@ -760,6 +780,7 @@ export async function loadMessages(client: MessageClient, sessionID: string, opt
       }
       fresh.push(message);
     }
+    options.onProgress?.({ page: page + 1, messages: fresh.length, done: false });
     if (reached) break;
     const next = result.cursor?.next ?? undefined;
     if (!next) break;
@@ -776,6 +797,7 @@ export async function loadMessages(client: MessageClient, sessionID: string, opt
     return cached.data;
   }
 
+  options.onProgress?.({ page: maxPages, messages: fresh.length, done: true });
   const parsed = await collectAsync(fresh, { signal: options.signal, chunk: options.chunk });
   const result: Collected =
     cached && cached.ids.size
@@ -788,7 +810,14 @@ export async function loadMessages(client: MessageClient, sessionID: string, opt
       const id = idOf(message);
       if (id) ids.add(id);
     }
-    CACHE.set(key, { updated: options.updated, head: head || cached?.head || "", ids, data: result, at: Date.now() });
+    CACHE.set(key, {
+      updated: options.updated,
+      revision: options.revision,
+      head: head || cached?.head || "",
+      ids,
+      data: result,
+      at: Date.now(),
+    });
     pruneCache();
   }
 

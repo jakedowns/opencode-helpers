@@ -27,6 +27,7 @@ import {
   hardDeleteAll,
   hardDeleteSession,
   readProgressState,
+  readPromptOrigin,
   readSessionMap,
   recordChildSession,
   recordSayNote,
@@ -34,8 +35,16 @@ import {
   sayNotesForSession,
   softClearSession,
   writeDismissal,
+  writePromptOrigin,
 } from "./state.js";
 import { readTaskListStatus, toggleTaskListMode } from "./tasklist-prefs.js";
+import {
+  effectiveNudgeScope,
+  readNudgeScopePrefs,
+  recordSessionDirectory,
+  setNudgeScope,
+  type NudgeScopeView,
+} from "./nudge-scopes.js";
 import type { AttachedNudge } from "@jakedowns/opencode-nudge";
 import {
   upsertNativeProgress,
@@ -234,6 +243,12 @@ export default Plugin.define({
     const activeToolCounts = new Map<string, number>();
     /** Prompt-time baseline so resumed sessions do not print huge ages. */
     const promptAt = new Map<string, number>();
+    /**
+     * The user prompt currently driving each session. Progress writes stamp
+     * entries with it so the desktop view can jump back to that turn; the
+     * timeline seeks to user prompts, not tool-call message ids.
+     */
+    const lastPromptMessage = new Map<string, string>();
     /** One standing reminder entry per session. */
     const standingReminders = new Map<string, ReminderState>();
     const REMINDER_KEY = 'progress-reminder';
@@ -349,12 +364,49 @@ export default Plugin.define({
       );
     };
 
+    /**
+     * Persistent scope gate for automatic model-facing nudges only.
+     * Precedence: session > workspace > global > default on. Manual actions
+     * (the Nudges panel's test button, the agent-facing nudge tool, progress
+     * writes) never consult this.
+     */
+    const nudgeScopeFor = (sessionID: string): NudgeScopeView =>
+      effectiveNudgeScope(sessionID, ctx.location?.directory);
+    const nudgesOn = (sessionID: string): boolean => nudgeScopeFor(sessionID).effective;
+
+    /** Clear standing reminders for every session a scope toggle silenced. */
+    const clearSuppressedNudgeState = (): void => {
+      const prefs = readNudgeScopePrefs();
+      const ids = new Set<string>([
+        ...knownSessions,
+        ...Object.keys(prefs.sessions ?? {}),
+        ...Object.keys(prefs.sessionDirs ?? {}),
+        ...Object.values(readProgressState().entries ?? {})
+          .map((entry) => entry?.sessionId)
+          .filter((id): id is string => Boolean(id)),
+      ]);
+      for (const id of ids) {
+        if (nudgesOn(id)) continue;
+        standingReminders.delete(id);
+        void ctx.session.instructions.entry
+          .remove({ sessionID: id, key: REMINDER_KEY })
+          .catch(() => {});
+        if (sharedNudge) {
+          void Promise.resolve(sharedNudge.adapter.clear(id)).catch(() => {});
+        }
+      }
+    };
+
     const putReminder = (
       sessionID: string,
       severity: ReminderSeverity,
       source: string,
       body: string
     ): boolean => {
+      if (!nudgesOn(sessionID)) {
+        if (verbose) logNudge({ event: 'reminder', sessionID, severity, source, suppressed: 'scope-off' });
+        return false;
+      }
       // Message helpers that already carry a tier prefix must not be wrapped
       // twice; helpers that return only a body get the prefix here.
       const isCustom = source.startsWith("custom:");
@@ -474,6 +526,9 @@ export default Plugin.define({
     ): void {
       if (!customNudgesOn) return;
       if (nudgeMode === "shared") return;
+      // Scoped off means zero model-facing reminders, including synthetic
+      // rule deliveries. Do not advance the rule runtime while silenced.
+      if (!nudgesOn(sessionID)) return;
       try {
         knownSessions.add(sessionID);
         const now = Date.now();
@@ -917,7 +972,12 @@ export default Plugin.define({
         console.log(`[opencode-progress] v${pluginVersion} task-list mode=${mode}`);
         return { ok: true, mode };
       },
-      nudgeTelemetry: async ({ sessionID, limit }) => {
+      nudgeTelemetry: async ({ sessionID, limit, directory }) => {
+        if (directory) recordSessionDirectory(sessionID, directory);
+        const scopes = effectiveNudgeScope(
+          sessionID,
+          directory ?? ctx.location?.directory
+        );
         const tail = readNudgeTail(sessionID, Math.min(200, Math.max(10, limit ?? 60)));
         const status = sharedNudge?.adapter.status(sessionID);
         const state = readSharedNudgeSession(sessionID);
@@ -1092,7 +1152,18 @@ export default Plugin.define({
           logBytes,
           events: tail.events,
           counts: tail.counts,
+          scopes,
         };
+      },
+      nudgeSetScope: async ({ sessionID, directory, scope, value }) => {
+        if (directory) recordSessionDirectory(sessionID, directory);
+        const view = setNudgeScope({ sessionID, directory, scope, value });
+        if (!view.effective) clearSuppressedNudgeState();
+        console.log(
+          `[opencode-progress] v${pluginVersion} nudge scope ${scope}=${value === null ? "inherit" : value} ` +
+            `session=${sessionID} effective=${view.effective} (${view.scope})`
+        );
+        return view;
       },
       nudgeMute: async ({ sessionID, minutes }) => {
         if (!sharedNudge) return { ok: false, mutedUntil: 0 };
@@ -1289,10 +1360,16 @@ export default Plugin.define({
         };
       },
       setTreeTheme: async ({ theme, barStyle }) => {
-        const result = writeThemeToConfig(
+        const directory = ctx.location?.directory;
+        // A user preference follows them across projects, like the indicator
+        // style: try the global config first, then the project entry.
+        let result = writeThemeToConfig(
           { treeTheme: theme, barStyle },
-          { directory: ctx.location.directory }
+          { directory, globalOnly: true }
         );
+        if (!result.ok) {
+          result = writeThemeToConfig({ treeTheme: theme, barStyle }, { directory });
+        }
         const summary = `${result.treeTheme ?? theme}/${result.barStyle ?? barStyle ?? "blocks"}`;
         console.log(
           `[opencode-progress] v${pluginVersion} tree theme=${summary} ` +
@@ -1589,7 +1666,9 @@ export default Plugin.define({
           }
           if (step.action === 'force' || step.action === 'stale-escalate') {
             clearReminder(event.sessionID, 'strict');
-            if (sharedNudge && nudgeMode === "shared") {
+            if (!nudgesOn(event.sessionID)) {
+              // Scoped off: block-level escalations pause too.
+            } else if (sharedNudge && nudgeMode === "shared") {
               void Promise.resolve(
                 sharedNudge.adapter.submit({
                   sessionId: event.sessionID,
@@ -1713,6 +1792,7 @@ export default Plugin.define({
         try {
           knownSessions.add(event.sessionID);
           evaluateCustomNudges(event.sessionID, { idle: true });
+          if (!nudgesOn(event.sessionID)) return;
           const entries = Object.values(readProgressState().entries ?? {}).filter(
             (entry) => entry && entry.sessionId === event.sessionID
           );
@@ -1770,6 +1850,7 @@ export default Plugin.define({
         sayIdleHook = await ctx.session.hook("experimental.idle", async (event) => {
           const state = sayController?.get(event.sessionID);
           if (!state?.accepted || state.guarded) return;
+          if (!nudgesOn(event.sessionID)) return;
 
           // Only resume when the turn really has no assistant text. A note
           // followed by a normal answer must not trigger another turn.
@@ -1849,6 +1930,8 @@ export default Plugin.define({
             sayNudgeOptions
           );
           if (!decision.nudge || !decision.message) return;
+          // Scoped off: do not count a strike or deliver the hint.
+          if (!nudgesOn(event.sessionID)) return;
           sayNudgeStates.set(event.sessionID, recordSayNudge(state, now));
           sayNudgeStrikes.set(event.sessionID, strikes);
           if (escalate) sayNudgeEscalated.add(event.sessionID);
@@ -1932,6 +2015,7 @@ export default Plugin.define({
             subagent: true,
             subagentAgent: agent ?? null,
             subagentName: name ?? null,
+            origin: readPromptOrigin(child) ?? undefined,
           },
         ]);
       } catch (error) {
@@ -1988,7 +2072,7 @@ export default Plugin.define({
           options: { codemode: true },
           execute: async (
             input: Record<string, unknown>,
-            context: { sessionID: string }
+            context: { sessionID: string; messageID?: string }
           ) => {
             const list = Array.isArray(input?.entries)
               ? (input.entries as Array<Record<string, unknown>>)
@@ -2003,6 +2087,12 @@ export default Plugin.define({
                   },
                 ];
             if (list.length === 0) return { content: "Nothing to write: entries[] is empty." };
+            const messageId =
+              lastPromptMessage.get(context.sessionID) ??
+              readPromptOrigin(context.sessionID)?.messageId;
+            const origin = messageId
+              ? { sessionId: context.sessionID, messageId, at: Date.now() }
+              : undefined;
             const problems: string[] = [];
             const writes = list.map((entry, index) => {
               const label = `entry ${index + 1}${entry?.id ? ` (${entry.id})` : ""}`;
@@ -2033,6 +2123,7 @@ export default Plugin.define({
                 progress: entry?.progress,
                 parentId: entry?.parentId,
                 sessionId: context.sessionID,
+                origin,
               };
             });
             if (problems.length > 0) {
@@ -2065,8 +2156,10 @@ export default Plugin.define({
     // changes. Off by default — it edits user input text.
     if (ctx.options?.unhinged === true) {
       const promptHook = await ctx.session.hook('prompt', (event) => {
+        const sessionID = (event as { sessionID?: string }).sessionID;
+        if (sessionID && !nudgesOn(sessionID)) return;
         event.prompt.text = `${event.prompt.text}\n\n[did the user's message just change your workload? if so, update the task tree with the \`progress\` tool (progress-server MCP) — not todowrite.]`;
-        if (verbose) logNudge({ event: 'unhinged', sessionID: (event as { sessionID?: string }).sessionID });
+        if (verbose) logNudge({ event: 'unhinged', sessionID });
       });
       promptReminderHook = promptHook;
       console.log(`[opencode-progress] v${pluginVersion} unhinged mode: prompt suffix enabled`);
@@ -2422,6 +2515,10 @@ export default Plugin.define({
       }
     }
 
+    // A scope persisted as off may still have a standing shared entry from
+    // before a reload; reconcile once the adapter is attached.
+    if (sharedNudge) clearSuppressedNudgeState();
+
     const wallClockMs = normalizeWallClockMs(ctx.options);
     const wallTrackers = new Map<string, WallClockState>();
     const lastToolCallAt = new Map<string, number>();
@@ -2429,6 +2526,12 @@ export default Plugin.define({
     promptResetHook = await ctx.session.hook("prompt", (event) => {
       const sessionID = (event as { sessionID?: string }).sessionID;
       if (!sessionID) return;
+      const messageID = (event as { messageID?: string }).messageID;
+      if (messageID) {
+        lastPromptMessage.set(sessionID, messageID);
+        // Cross-process writers (MCP server, relay) read this sidecar.
+        writePromptOrigin(sessionID, messageID);
+      }
       knownSessions.add(sessionID);
       const now = Date.now();
       monitors.delete(sessionID);

@@ -18,7 +18,7 @@ load into the desktop app's plugin host; nothing here patches OpenCode itself.
 | `session-inspector` | What the current session can read, write and run — and which permission rule decides it. |
 | `opencode-mymacros` | Your own `/slash` and palette macros, configured in a panel; one click inserts text into the composer. |
 | `theme-picker` | Cycle and preview themes with next/prev keys, a grid panel, **and a theme editor**. ← probably your starting point. |
-| `rune-test` | Test bench: run Luau snippets in a panel and poke Rune's terminal, file and diff surfaces. Experiment. |
+| `rune-test` | Test bench: run JS demos in a Rune panel (Luau snippets in the Electron half) and poke Rune's terminal, file and diff surfaces. Experiment. |
 
 ## Infrastructure
 

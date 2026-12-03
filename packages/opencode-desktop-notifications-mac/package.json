@@ -1,0 +1,25 @@
+{
+  "name": "opencode-desktop-notifications-mac",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Native macOS notification toasts when OpenCode asks a question or requests permission.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.4.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  }
+}

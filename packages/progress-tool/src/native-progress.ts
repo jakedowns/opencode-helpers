@@ -12,7 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { stateFilePath, readProgressState } from "./state.js";
 import { normalizeProgressText } from "./tree.js";
-import type { ProgressStatus } from "./types.js";
+import type { ProgressOrigin, ProgressStatus } from "./types.js";
 
 export interface NativeProgressInput {
   id: string;
@@ -25,6 +25,8 @@ export interface NativeProgressInput {
   subagent?: boolean;
   subagentAgent?: string | null;
   subagentName?: string | null;
+  /** Chat position to jump back to; omit to keep the existing one. */
+  origin?: ProgressOrigin | null;
 }
 
 const STATUSES: readonly ProgressStatus[] = [
@@ -93,6 +95,10 @@ export function upsertNativeProgress(inputs: readonly NativeProgressInput[]): nu
           : terminalRestart
             ? null
             : normalizeProgressText(prev?.detail ?? null);
+      // Agent writes move the jump target to the turn that just reported.
+      // Writes without an origin (relay/MCP updates) keep it.
+      const origin =
+        input.origin !== undefined ? input.origin : prev?.origin ?? null;
       const entry = {
         ...(prev ?? {}),
         id: input.id,
@@ -107,6 +113,7 @@ export function upsertNativeProgress(inputs: readonly NativeProgressInput[]): nu
         createdAt: prev?.createdAt ?? now,
         updatedAt: now,
         statusUpdatedAt: now,
+        ...(origin ? { origin } : {}),
         ...(input.subagent || prev?.subagent ? { subagent: true } : {}),
         ...(input.subagentAgent
           ? { subagentAgent: input.subagentAgent }
@@ -119,6 +126,7 @@ export function upsertNativeProgress(inputs: readonly NativeProgressInput[]): nu
             ? { subagentName: prev.subagentName }
             : {}),
       };
+      if (!origin) delete (entry as { origin?: unknown }).origin;
       // Agent writes revive soft-cleared/dismissed entries.
       delete (entry as { cleared?: unknown }).cleared;
       delete (entry as { dismissed?: unknown }).dismissed;

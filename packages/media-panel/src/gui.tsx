@@ -7,7 +7,7 @@
  * panel uses, then split into three tabs that stay newest-first and deduped.
  */
 
-import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, ErrorBoundary, For, on, onCleanup, onMount, Show } from "solid-js";
 import { MenuItem, Panel, Plugin, Registry, type IconName, type MountedSession, type PanelTab } from "@opencode/plugin/gui";
 import { loadMessages, mediaHash, type Attachment, type AttachmentKind, type LinkItem } from "./collect";
 import { Annotator, inlineBase64 } from "./annotate";
@@ -107,6 +107,25 @@ const rowStyle = {
   font: "inherit",
   cursor: "pointer",
   "text-align": "left",
+} as const;
+
+/**
+ * Row variants composed once, at module scope. Written inline as
+ * `style={{ ...rowStyle, "grid-template-columns": … }}` the compiler hoists the
+ * literal half into the template and then re-applies the spread at runtime,
+ * which restores rowStyle's 22px first column and squeezes the row's text into a
+ * sliver. An identifier keeps the whole object dynamic and the override last.
+ */
+const mediaRowStyle = {
+  ...rowStyle,
+  "grid-template-columns": "34px minmax(0, 1fr)",
+  padding: "4px 8px",
+} as const;
+
+const linkRowStyle = {
+  ...rowStyle,
+  "grid-template-columns": "minmax(0, 1fr)",
+  padding: "8px 10px",
 } as const;
 
 /** A failure report reads like a log: monospace, wraps anywhere, scrolls. */
@@ -444,6 +463,34 @@ function ShowMore(props: { total: number; shown: number; onClick: () => void }) 
   );
 }
 
+/** Where a long scan is: the newest count first, then a bar when there is a total. */
+function ProgressBar(props: { label: string; done: number; total?: number }) {
+  const percent = () =>
+    props.total && props.total > 0
+      ? Math.min(100, Math.max(0, Math.round((props.done / props.total) * 100)))
+      : undefined;
+  return (
+    <div style={{ padding: "6px 12px 8px", display: "grid", gap: "4px" }}>
+      <div style={{ display: "flex", gap: "8px", "align-items": "baseline", color: "rgba(127,127,127,1)", "font-size": "10.5px" }}>
+        <span style={{ "min-width": "0", ...ellipsis }}>{props.label}</span>
+        <span style={{ "margin-left": "auto", "white-space": "nowrap" }}>
+          {props.total ? `${props.done} / ${props.total}` : props.done}
+        </span>
+      </div>
+      <div style={{ height: "3px", "border-radius": "2px", background: "rgba(127,127,127,0.2)", overflow: "hidden" }}>
+        <div
+          style={{
+            height: "100%",
+            width: percent() === undefined ? "30%" : percent() + "%",
+            background: "rgba(80,150,255,0.9)",
+            transition: "width 120ms linear",
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
 function MediaTile(props: { item: Attachment; src: string | undefined; onOpen: () => void }) {
   return (
     <button
@@ -496,7 +543,7 @@ function MediaRow(props: { item: Attachment; src: string | undefined; onOpen: ()
       type="button"
       onClick={props.onOpen}
       title={props.item.path ?? props.item.url ?? props.item.name}
-      style={{ ...rowStyle, "grid-template-columns": "34px minmax(0, 1fr)", padding: "4px 8px" }}
+      style={mediaRowStyle}
     >
       <span style={mediaThumb}>
         <Show
@@ -543,7 +590,7 @@ function LinkRow(props: { item: LinkItem; onOpen: () => void }) {
       type="button"
       onClick={props.onOpen}
       title={props.item.url}
-      style={{ ...rowStyle, "grid-template-columns": "minmax(0, 1fr)", padding: "8px 10px" }}
+      style={linkRowStyle}
     >
       <span style={{ display: "grid", gap: "3px", "min-width": "0" }}>
         <span style={{ display: "flex", gap: "8px", "align-items": "baseline", "min-width": "0" }}>
@@ -910,6 +957,8 @@ export default Plugin.define({
        * directories that get cleaned, so a tile can outlive what it points at.
        */
       const [gone, setGone] = createSignal<ReadonlySet<string>>(new Set<string>());
+      /** Where a long read or on-disk check stands, for the progress bar. */
+      const [scan, setScan] = createSignal<{ label: string; done: number; total?: number } | undefined>();
 
       /** The app version, when the host reports one. */
       const appVersion = (): string => {
@@ -965,12 +1014,37 @@ export default Plugin.define({
         }
       };
 
+      /**
+       * How much there is to read. `time.updated` is the cheap stamp, but it is
+       * one field of a synced store and can lag a message that already arrived;
+       * the loaded message count moves with the transcript itself, so the panel
+       * rescans for an attachment even when the stamp has not caught up.
+       */
+      const messageCountOf = (session: MountedSession): number => {
+        try {
+          return session.server.data?.session?.message?.list(session.id).length ?? 0;
+        } catch {
+          return 0;
+        }
+      };
+
+      const loadOf = (session: MountedSession): string => {
+        try {
+          const synced = session.server.data;
+          if (!synced || synced.session.missing(session.id)) return `${updatedOf(session) ?? 0}:0`;
+          const updated = synced.session.get(session.id)?.time?.updated ?? 0;
+          return `${updated}:${messageCountOf(session)}`;
+        } catch {
+          return `${updatedOf(session) ?? 0}:0`;
+        }
+      };
+
       let controller: AbortController | undefined;
       let forceNext = false;
       onCleanup(() => controller?.abort());
 
       const [data, { refetch }] = createResource(
-        () => `${props.session().key}\0${updatedOf(props.session()) ?? 0}`,
+        () => `${props.session().key}\0${loadOf(props.session())}`,
         async () => {
           controller?.abort();
           controller = new AbortController();
@@ -980,8 +1054,13 @@ export default Plugin.define({
           return loadMessages(session.server.client, session.id, {
             cacheKey: session.key,
             updated: updatedOf(session),
+            revision: messageCountOf(session),
             signal: controller.signal,
             force,
+            onProgress: ({ messages, done }) => {
+              if (done) return;
+              setScan({ label: "Reading messages", done: messages });
+            },
           });
         },
       );
@@ -1023,14 +1102,36 @@ export default Plugin.define({
       let checkRun = 0;
 
       /** Re-checks every collected path once the messages load, and hides the ones that are gone. */
+      const PRUNE_BATCH = 4;
+
+      /**
+       * Asks the host about each path, a few at a time and yielding between
+       * batches. Each answer lists a directory on the server, so firing a
+       * session's worth at once was enough to stall the whole window.
+       */
       const pruneMissing = async (items: readonly Attachment[]) => {
         const paths = [...new Set(items.map((item) => item.path).filter((path): path is string => !!path))];
-        if (!paths.length) return;
+        if (!paths.length) {
+          setScan(undefined);
+          return;
+        }
         const mine = ++checkRun;
-        const checks = await Promise.all(
-          paths.map(async (path) => [path, await fileExists(path)] as const),
-        );
+        const checks: (readonly [string, boolean | undefined])[] = [];
+        setScan({ label: "Checking files on disk", done: 0, total: paths.length });
+        for (let index = 0; index < paths.length; index += PRUNE_BATCH) {
+          if (mine !== checkRun) return;
+          const batch = paths.slice(index, index + PRUNE_BATCH);
+          checks.push(...(await Promise.all(batch.map(async (path) => [path, await fileExists(path)] as const))));
+          if (mine !== checkRun) return;
+          setScan({
+            label: "Checking files on disk",
+            done: Math.min(paths.length, index + batch.length),
+            total: paths.length,
+          });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
         if (mine !== checkRun) return;
+        setScan(undefined);
         // Nothing could be checked: leave the grid as it was.
         if (!checks.some(([, present]) => present !== undefined)) return;
         const missing = new Set(checks.filter(([, present]) => present === false).map(([path]) => path));
@@ -1042,6 +1143,7 @@ export default Plugin.define({
           () => [data(), ctx.screen.current(), ctx.sessions.current()] as const,
           ([collected]) => {
             if (collected) void pruneMissing(collected.media);
+            else setScan(undefined);
           },
         ),
       );
@@ -1447,6 +1549,17 @@ export default Plugin.define({
             </div>
           </Show>
 
+          <Show when={scan()}>
+            {(state) => <ProgressBar label={state().label} done={state().done} total={state().total} />}
+          </Show>
+          <Show when={scope() === "all" && allStatus().scanning}>
+            <ProgressBar
+              label="Scanning sessions"
+              done={allStatus().scanned}
+              total={allStatus().total || undefined}
+            />
+          </Show>
+
           <div style={{ flex: "1", "min-height": "0", "overflow-y": "auto", padding: "10px" }}>
             <Show when={data.loading}>
               <p style={loadingStyle}>Loading…</p>
@@ -1596,7 +1709,18 @@ export default Plugin.define({
         icon: "photo",
       },
       list: (input) => (input.open.includes(TAB) ? [tab] : []),
-      render: (input) => <Body session={() => input.session} />,
+      render: (input) => (
+        <ErrorBoundary
+          fallback={(error) => (
+            <div style={{ padding: "12px", "font-size": "12.5px", color: "rgba(220,80,60,1)", "white-space": "pre-wrap" }}>
+              <div style={{ "font-weight": "600", "margin-bottom": "6px" }}>The media panel hit an error</div>
+              <div>{errorText(error)}</div>
+            </div>
+          )}
+        >
+          <Body session={() => input.session} />
+        </ErrorBoundary>
+      ),
     });
 
     const openPanel = () => {
