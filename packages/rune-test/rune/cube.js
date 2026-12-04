@@ -3,11 +3,12 @@
 // a perspective divide, sorted back to front, and scanline-filled with alpha blending over
 // whatever is already in the buffer — so you see the far faces through the near ones.
 //
-// Two things here are about the interpreter the plugin runs under rather than the maths: the
-// blend is written out in the pixel loop instead of calling a helper (a call costs about as much
-// as the blend), and the frame is cleared through a 32-bit word view, because `fill` on 64,000
-// words is a quarter of the work of `fill` on 256,000 bytes and `Uint8Array.set` per row is the
-// slowest of the three.
+// Three things here are about the interpreter the plugin runs under rather than the maths: the
+// blend reads and writes whole 32-bit words through two 65,536-entry lookup tables (a face's
+// source colour is constant, so its half of every blended pixel depends only on the destination
+// pair of bytes), the frame is cleared through a 32-bit word view, because `fill` on 64,000
+// words is a quarter of the work of `fill` on 256,000 bytes, and `Uint8Array.set` per row is
+// the slowest of the three.
 
 /**
  * @typedef {Object} Stage
@@ -60,17 +61,58 @@ const FACE_CORNERS = FACES.map((face) => face.corners);
 const FACE_COUNT = FACES.length;
 
 /**
+ * Per face colour: two 16-bit tables. The low one maps a destination `r,g` pair to the blended
+ * pair, the high one maps `b,a`. The arithmetic is exactly the byte loop's
+ * `floor((colour*128 + dst*127) / 255)`, so the pixels are unchanged.
+ * @type {Record<string, Uint16Array[]>}
+ */
+const PAIR_LUTS = Object.create(null);
+
+/**
+ * @param {number} r
+ * @param {number} g
+ * @param {number} b
+ * @param {number} alpha
+ * @returns {Uint16Array[]}
+ */
+function buildPair(r, g, b, alpha) {
+    const inverse = 255 - alpha;
+    // One 256-entry divide per channel, then the 64k pair table is just packing: a divide is
+    // far dearer than the mask and shift, and there are 256 times fewer of them this way.
+    const chR = new Uint32Array(256);
+    const chG = new Uint32Array(256);
+    const chB = new Uint32Array(256);
+    const chA = new Uint32Array(256);
+    const ra = (r & 255) * alpha;
+    const ga = (g & 255) * alpha;
+    const ba = (b & 255) * alpha;
+    for (let k = 0; k < 256; k++) {
+        chR[k] = (ra + k * inverse) / 255;
+        chG[k] = (ga + k * inverse) / 255;
+        chB[k] = (ba + k * inverse) / 255;
+        chA[k] = MIN(255, FLOOR(alpha + (k * inverse) / 255));
+    }
+    const lo = new Uint16Array(65536);
+    const hi = new Uint16Array(65536);
+    for (let k = 0; k < 65536; k++) {
+        lo[k] = chR[k & 255] | (chG[k >>> 8] << 8);
+        hi[k] = chB[k & 255] | (chA[k >>> 8] << 8);
+    }
+    return [lo, hi];
+}
+
+/**
  * One convex quad, filled by scanline with alpha blending. Points are four x,y pairs, flat.
  * Only the row's leftmost and rightmost crossing are ever used, so they come from a min and a
  * max rather than from sorting a fresh array on every scanline.
- * @param {Uint8Array} buf
  * @param {number} width
  * @param {number} height
  * @param {Float64Array} quad flat x,y pairs: four corners
  * @param {Vec3} color
  * @param {number} alpha
+ * @param {Uint32Array} words the frame, four bytes at a time
  */
-function fillQuad(buf, width, height, quad, color, alpha) {
+function fillQuad(width, height, quad, color, alpha, words) {
     let minY = Infinity;
     let maxY = -Infinity;
     for (let i = 0; i < 4; i++) {
@@ -85,11 +127,17 @@ function fillQuad(buf, width, height, quad, color, alpha) {
     const y0 = MAX(0, FLOOR(minY));
     const y1 = MIN(height - 1, CEIL(maxY));
 
-    // Constant for the whole face, so the pixel loop only multiplies.
-    const inverse = 255 - alpha;
-    const ra = color[0] * alpha;
-    const ga = color[1] * alpha;
-    const ba = color[2] * alpha;
+    // The blend is per channel: out = floor((colour*alpha + dst*(255-alpha)) / 255). The source
+    // is constant for a face, so the whole mapping from a destination pair of bytes to an output
+    // pair is a table; it is built on the face's first frame and reused after that.
+    const key = (color[0] & 255) + "," + (color[1] & 255) + "," + (color[2] & 255);
+    let pair = PAIR_LUTS[key];
+    if (pair === undefined) {
+        pair = buildPair(color[0], color[1], color[2], alpha);
+        PAIR_LUTS[key] = pair;
+    }
+    const lutLo = pair[0];
+    const lutHi = pair[1];
 
     for (let y = y0; y <= y1; y++) {
         let lo = Infinity;
@@ -116,19 +164,11 @@ function fillQuad(buf, width, height, quad, color, alpha) {
         if (hits >= 2) {
             const from = MAX(0, FLOOR(lo));
             const to = MIN(width - 1, CEIL(hi));
-            let at = (y * width + from) * 4;
+            let wi = y * width + from;
             for (let x = from; x <= to; x++) {
-                const dr = buf[at];
-                const dg = buf[at + 1];
-                const db = buf[at + 2];
-                const da = buf[at + 3];
-                // Storing into a Uint8Array truncates toward zero, so a channel in 0..255 keeps
-                // its floor for free; only the alpha, which is read back as a number, needs one.
-                buf[at] = (ra + dr * inverse) / 255;
-                buf[at + 1] = (ga + dg * inverse) / 255;
-                buf[at + 2] = (ba + db * inverse) / 255;
-                buf[at + 3] = MIN(255, FLOOR(alpha + (da * inverse) / 255));
-                at += 4;
+                const dst = words[wi];
+                words[wi] = lutLo[dst & 65535] | (lutHi[dst >>> 16] << 16);
+                wi += 1;
             }
         }
     }
@@ -218,7 +258,7 @@ function makeStage(width, height) {
                 quad[5] = py[c[2]];
                 quad[6] = px[c[3]];
                 quad[7] = py[c[3]];
-                fillQuad(frame, width, height, quad, FACES[f].color, ALPHA);
+                fillQuad(width, height, quad, FACES[f].color, ALPHA, words);
             }
 
             return frame;

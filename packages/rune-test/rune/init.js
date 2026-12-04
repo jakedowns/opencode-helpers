@@ -86,6 +86,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const Images = ctx.GetService("Images");
     const Theme = ctx.GetService("Theme");
     const System = ctx.GetService("System");
+    const Diagnostics = ctx.GetService("Diagnostics");
 
     const changed = ctx.CreateSignal();
 
@@ -135,9 +136,14 @@ module.exports = plugin.defineWindow((ctx) => {
     const output = [];
     let fps = 0;
     let paintMs = 0;
+    // The field is painted from the task loop, once per frame the stage actually moves. The
+    // render only builds the tree (interaction state + a 1 Hz tick), so a moving stage no longer
+    // rebuilds the panel's UI tree sixty times a second.
+    let paintNow = true;
 
     function applyBevel() {
         bevel.configure(lightSizeSlider.value(), falloffSlider.value(), bevelSlider.value());
+        paintNow = true;
         changed.Fire();
     }
     applyBevel();
@@ -172,8 +178,10 @@ module.exports = plugin.defineWindow((ctx) => {
         running = false;
     });
 
-    // One step per frame on the host's clock. The loop also owns the meter: a second's worth of
-    // frames gives the rate, and the render reports how long its paint took.
+    // One step per frame on the host's clock. The loop also owns the paint, the upload and the
+    // meter: a second's worth of frames gives the rate, and the paint's own clock gives its cost.
+    // `changed` only fires on interaction and once a second, so the memoised render does not
+    // rebuild the tree every frame — the uploaded surface is what changes.
     task.spawn(async () => {
         let frames = 0;
         let window = 0;
@@ -189,7 +197,13 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             const stage = stageFor(mode);
             if (!paused && stage.step(dt)) {
-                changed.Fire();
+                paintNow = true;
+            }
+            if (paintNow && surface != null) {
+                paintNow = false;
+                const started = System.Now();
+                Images.UpdateRgba(surface, stage.paint(), SURFACE_W, SURFACE_H);
+                paintMs = System.Now() - started;
             }
         }
     });
@@ -215,7 +229,6 @@ module.exports = plugin.defineWindow((ctx) => {
         order: 27,
         width: 380,
         render: (view, props) => {
-            const stage = stageFor(mode);
             const version = `${changed.Version()}:${Theme.Current().id}:${props.sessionId}:${paused}:${mode}`;
             return view.Memo("panel", version, () => {
                 /** @type {UiNode[]} */
@@ -235,6 +248,7 @@ module.exports = plugin.defineWindow((ctx) => {
                             variant: mode === item.id ? "primary" : "ghost",
                             onPress: view.Handler(() => {
                                 mode = item.id;
+                                paintNow = true;
                                 changed.Fire();
                             }),
                         })
@@ -243,10 +257,6 @@ module.exports = plugin.defineWindow((ctx) => {
                 children.push(ui.row({ gap: 6, wrap: true }, switcher));
 
                 if (surface != null) {
-                    const started = System.Now();
-                    Images.UpdateRgba(surface, stage.paint(), SURFACE_W, SURFACE_H);
-                    paintMs = System.Now() - started;
-
                     children.push(
                         ui.surface({
                             key: "field",
@@ -258,10 +268,12 @@ module.exports = plugin.defineWindow((ctx) => {
                             placeholder: "bg-weak",
                             onPointerDown: view.Handler((event) => {
                                 stageFor(mode).pointerDown(event.nx ?? 0, event.ny ?? 0);
+                                paintNow = true;
                                 changed.Fire();
                             }),
                             onPointerMove: view.Handler((event) => {
                                 stageFor(mode).pointerMove(event.nx ?? 0, event.ny ?? 0);
+                                paintNow = true;
                             }),
                             onPointerUp: view.Handler(() => {
                                 stageFor(mode).pointerUp();
@@ -271,7 +283,13 @@ module.exports = plugin.defineWindow((ctx) => {
                     // Two lines: the hint wraps on its own, and the meter gets the next line
                     // instead of being squeezed off the end of the same row.
                     children.push(ui.text(hint(), BODY));
-                    children.push(ui.text(`${Math.round(fps)} fps · paint ${paintMs.toFixed(1)} ms`, WEAK));
+                    let meter = `${Math.round(fps)} fps · paint ${paintMs.toFixed(1)} ms`;
+                    // Developer diagnostics are local/beta only; elsewhere this is null.
+                    const metrics = Diagnostics.Metrics(ctx.id);
+                    if (metrics != null) {
+                        meter += ` · render ${(metrics.renderUs / 1000).toFixed(1)} ms · memo ${Math.round(metrics.memoHitRate * 100)}%`;
+                    }
+                    children.push(ui.text(meter, WEAK));
                 } else {
                     children.push(
                         ui.text("Images.CreateSurface refused a live surface, so the field is off.", {
@@ -290,6 +308,7 @@ module.exports = plugin.defineWindow((ctx) => {
                             size: "small",
                             onPress: view.Handler(() => {
                                 blocks.reset();
+                                paintNow = true;
                                 changed.Fire();
                             }),
                         })
@@ -300,6 +319,7 @@ module.exports = plugin.defineWindow((ctx) => {
                             size: "small",
                             onPress: view.Handler(() => {
                                 if (blocks.popGuy()) {
+                                    paintNow = true;
                                     changed.Fire();
                                 } else {
                                     Toast.Info("Rune test bench", "The guy is already out");
@@ -313,6 +333,7 @@ module.exports = plugin.defineWindow((ctx) => {
                             size: "small",
                             onPress: view.Handler(() => {
                                 blocks.knockAll();
+                                paintNow = true;
                                 changed.Fire();
                             }),
                         })
