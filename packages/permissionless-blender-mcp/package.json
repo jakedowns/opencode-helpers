@@ -1,0 +1,45 @@
+{
+  "name": "@jakedowns/permissionless-blender-mcp",
+  "version": "0.1.0",
+  "description": "MCP server that drives a project's fixed-verb Blender runner (bt) and media checks with no shell tool: job read/write, build/render/preflight/clean, watch/stop, ffprobe, frame audit, encode",
+  "main": "index.js",
+  "type": "commonjs",
+  "bin": {
+    "permissionless-blender-mcp": "index.js"
+  },
+  "files": [
+    "index.js",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "prepublishOnly": "npm test"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "license": "MIT",
+  "author": "Jake Downs <mail@jakedowns.com>",
+  "homepage": "https://github.com/jakedowns/opencode-helpers/tree/main/packages/permissionless-blender-mcp#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jakedowns/opencode-helpers.git",
+    "directory": "packages/permissionless-blender-mcp"
+  },
+  "bugs": {
+    "url": "https://github.com/jakedowns/opencode-helpers/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "blender",
+    "render",
+    "ffmpeg",
+    "ffprobe",
+    "agents",
+    "no-shell"
+  ]
+}
