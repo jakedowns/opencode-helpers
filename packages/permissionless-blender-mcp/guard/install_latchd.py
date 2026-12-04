@@ -16,8 +16,10 @@ SLUG = "".join(c if c.isalnum() else "-" for c in REPO.name.lower()).strip("-") 
 LABEL = f"com.{SLUG}.renderlatch"
 PLIST = pathlib.Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 DAEMON = REPO / "guard" / "latchd.py"
-# launchd agents cannot read the Desktop (TCC), so the running copy lives outside it
-INSTALL_DIR = pathlib.Path.home() / "Library" / "Application Support" / "renderlatch"
+# launchd agents cannot read the Desktop (TCC), so the running copy lives outside
+# it — per project, or two checkouts would overwrite each other's daemon
+INSTALL_DIR = (pathlib.Path.home() / "Library" / "Application Support" /
+               f"renderlatch-{SLUG}")
 INSTALLED = INSTALL_DIR / "latchd.py"
 LOG = INSTALL_DIR / "latchd.log"
 UID = subprocess.run(["id", "-u"], capture_output=True, text=True).stdout.strip()
