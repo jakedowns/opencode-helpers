@@ -531,6 +531,7 @@ if (process.argv[2] === "--exec") {
       const line = buf.slice(0, nl).trim();
       buf = buf.slice(nl + 1);
       if (!line) continue;
+      if (process.env.BT_MCP_DEBUG) log("<-", line.slice(0, 400));
       try {
         handle(JSON.parse(line));
       } catch (e) {
@@ -539,5 +540,11 @@ if (process.argv[2] === "--exec") {
     }
   });
   process.stdin.resume();
+  // A client that closes stdin is done with us; give buffered stdout a moment to
+  // drain before exiting so a health-check probe does not see a truncated stream.
+  process.stdin.on("end", () => setTimeout(() => process.exit(0), 1500));
+  process.stdout.on("error", (e) => {
+    if (e && e.code === "EPIPE") process.exit(0);
+  });
   log("up, project " + ROOT + ", bt " + BT);
 }
