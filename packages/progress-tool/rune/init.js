@@ -33,6 +33,8 @@ const ROW_TITLE = Object.freeze({ size: 12.5, color: "text-base" });
 const WEAK = Object.freeze({ size: 11.5, color: "text-weak" });
 /** @type {ui.TextProps} */
 const WEAKER = Object.freeze({ size: 11, color: "text-weaker" });
+/** @type {ui.BoxProps} */
+const DOT = Object.freeze({ w: 8, h: 8, radius: 4 });
 /** @type {ui.TextProps} */
 const PERCENT = Object.freeze({ size: 11, color: "text-weak", tabular: true });
 /** @type {ui.TextProps} */
@@ -564,7 +566,7 @@ module.exports = plugin.defineWindow((ctx) => {
     function indicatorMark(status) {
         const style = indicatorStyle.Get();
         if (style === "dot") {
-            return ui.box({ w: 8, h: 8, radius: 4, fill: tree.statusColor(status) });
+            return ui.box(DOT, { fill: tree.statusColor(status) });
         }
         return ui.text(tree.glyph(style, status), { size: 12, noWrap: true });
     }
