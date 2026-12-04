@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -201,4 +201,42 @@ test('bt_encode validates its inputs before running anything', async () => {
   } finally {
     c.close();
   }
+});
+test('shipped guard kills a job that overruns the per-frame cap', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pbm-guard-'));
+  fs.mkdirSync(path.join(dir, 'guard'));
+  fs.copyFileSync(path.join(__dirname, '..', 'guard', 'guard.py'), path.join(dir, 'guard', 'guard.py'));
+  fs.writeFileSync(
+    path.join(dir, 'guard', 'guard.toml'),
+    [
+      '[phases]',
+      'phase0 = 0.3',
+      '[guard]',
+      'overrun_factor = 1.0',
+      'startup_s = 1.0',
+      'poll_s = 0.05',
+      'frames_dir = "frames"',
+      'report = "guard_report.json"',
+      '',
+    ].join('\n'),
+  );
+  const started = Date.now();
+  const res = spawnSync(
+    'python3',
+    [
+      path.join(dir, 'guard', 'guard.py'), '--phase', 'phase0',
+      '--config', path.join(dir, 'guard', 'guard.toml'),
+      '--frames-dir', path.join(dir, 'frames'),
+      '--frames', '1',
+      '--', 'node', '-e', 'setTimeout(() => {}, 5000)',
+    ],
+    { encoding: 'utf8', timeout: 15000 },
+  );
+  const wall = (Date.now() - started) / 1000;
+  assert.strictEqual(res.status, 4, res.stderr);
+  assert.match(res.stderr, /no_first_frame/);
+  assert.ok(wall < 5, 'guard should stop the job near startup_s, took ' + wall + 's');
+  const report = JSON.parse(fs.readFileSync(path.join(dir, 'guard_report.json'), 'utf8'));
+  assert.strictEqual(report.verdict, 'no_first_frame');
+  assert.strictEqual(report.exit_code, 4);
 });

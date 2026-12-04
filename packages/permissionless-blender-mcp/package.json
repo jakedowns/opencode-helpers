@@ -9,7 +9,11 @@
   },
   "files": [
     "index.js",
-    "README.md"
+    "README.md",
+    "docs",
+    "examples",
+    "guard",
+    "skills"
   ],
   "scripts": {
     "test": "node --test test/*.test.js",

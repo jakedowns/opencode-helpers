@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""bt — fixed-verb runner (reference implementation).
+
+Five constant commands, no arguments; everything variable lives in
+`.bt/job.json`. That is what lets a permission rule be exactly the capability
+(`bt build`), instead of a wildcard that has to be granted again for every new
+command line.
+
+    bt status      show the active job; launches nothing
+    bt build       blender -b --python <job.script>
+    bt render      blender -b <job.scene> --python <job.script> -s/-e -a
+    bt preflight   one frame, cheap phase
+    bt clean       delete job.out (inside the project only)
+
+Layout it expects:
+
+    <project>/bin/bt            this file
+    <project>/guard/…           optional: guard.py + guard.toml (ship them here)
+    <project>/.bt/job.json      the variable part
+    <project>/…                 scripts, scenes, frame dirs
+
+Builds carry RENDER_GUARD_PHASE so an external latch does not kill background
+Blender that produces no frames; they are bounded by job.build_timeout_s instead.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+JOB_PATH = ROOT / ".bt" / "job.json"
+BLENDER = os.environ.get("BLENDER", "/Applications/Blender.app/Contents/MacOS/Blender")
+BUILD_TIMEOUT_S = 2700
+
+VERBS = ("status", "build", "render", "preflight", "clean")
+
+USAGE = """bt — fixed-verb Blender runner
+
+  bt status      show the active job (launches nothing)
+  bt build       run job.script headless
+  bt render      render job.frames from job.scene
+  bt preflight   render one cheap frame
+  bt clean       remove job's output directory
+
+Job file: .bt/job.json. No arguments — change the job file, not the command."""
+
+
+class JobError(Exception):
+    """Bad or missing job configuration. Exit 2, no subprocess."""
+
+
+def load_job() -> dict:
+    if not JOB_PATH.exists():
+        raise JobError(f"no job file at {JOB_PATH.relative_to(ROOT)}")
+    try:
+        job = json.loads(JOB_PATH.read_text())
+    except json.JSONDecodeError as exc:
+        raise JobError(f"job.json is not valid JSON: {exc}") from exc
+    if not isinstance(job, dict):
+        raise JobError("job.json must contain an object")
+    return job
+
+
+def confine(value: str, what: str) -> Path:
+    """Resolve a job path and refuse anything outside the project root."""
+    if not isinstance(value, str) or not value:
+        raise JobError(f"{what} must be a non-empty string")
+    candidate = (ROOT / value).resolve()
+    try:
+        candidate.relative_to(ROOT)
+    except ValueError:
+        raise JobError(f"{what} escapes the project: {value}") from None
+    return candidate
+
+
+def require_file(job: dict, key: str, suffix: str) -> Path:
+    if key not in job:
+        raise JobError(f"job.{key} is required for this verb")
+    path = confine(job[key], f"job.{key}")
+    if path.suffix != suffix:
+        raise JobError(f"job.{key} must be a {suffix} file")
+    if not path.exists():
+        raise JobError(f"job.{key} does not exist: {job[key]}")
+    return path
+
+
+def job_env(job: dict, extra: dict | None = None) -> dict:
+    env = os.environ.copy()
+    for key, value in (job.get("env") or {}).items():
+        if not key.isidentifier():
+            raise JobError(f"job.env key is not a variable name: {key!r}")
+        env[key] = str(value)
+    for key, value in (extra or {}).items():
+        env[key] = str(value)
+    return env
+
+
+def run(argv: list[str], env: dict, timeout: float | None = None) -> int:
+    """Run argv in its own process group; on timeout stop the group, return 124."""
+    print("$ " + " ".join(argv) + (f"   (timeout {timeout:.0f}s)" if timeout else ""),
+          flush=True)
+    try:
+        proc = subprocess.Popen(argv, cwd=ROOT, env=env, start_new_session=True)
+    except FileNotFoundError:
+        print(f"bt: not found: {argv[0]}", file=sys.stderr)
+        return 127
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print(f"bt: timed out after {timeout:.0f}s — stopping {argv[0]}", file=sys.stderr)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                break
+            try:
+                proc.wait(timeout=10)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        return 124
+
+
+def guard_path() -> Path | None:
+    for candidate in (os.environ.get("BT_GUARD"),
+                      ROOT / "guard" / "guard.py",
+                      ROOT / "render" / "guard.py"):
+        if candidate and Path(candidate).exists():
+            return Path(candidate)
+    return None
+
+
+def guarded(argv: list[str], job: dict, phase: str, frames: int | None = None) -> int:
+    """Render through the guard, which enforces the caps in guard.toml."""
+    guard = guard_path()
+    if guard is None:
+        print("bt: no guard.py found (guard/ or render/) — refusing to render unguarded",
+              file=sys.stderr)
+        return 2
+    cmd = [sys.executable, str(guard), "--phase", phase]
+    out = job.get("out")
+    if out:
+        cmd += ["--frames-dir", str(confine(out, "job.out"))]
+    if frames:
+        cmd += ["--frames", str(frames)]
+    return run(cmd + ["--"] + argv, job_env(job))
+
+
+def blender_argv(job: dict) -> list[str]:
+    argv = [BLENDER, "-b", "-noaudio"]
+    if job.get("scene"):
+        argv.append(str(require_file(job, "scene", ".blend")))
+    if job.get("script"):
+        argv += ["--python", str(require_file(job, "script", ".py"))]
+    return argv
+
+
+def frame_range(job: dict) -> tuple[int, int]:
+    frames = job.get("frames")
+    if isinstance(frames, list) and len(frames) == 2:
+        return int(frames[0]), int(frames[1])
+    if isinstance(frames, str) and "-" in frames:
+        start, end = frames.split("-", 1)
+        return int(start), int(end)
+    raise JobError('job.frames must be [start, end] or "start-end"')
+
+
+def cmd_status(job: dict) -> int:
+    print(f"project  {ROOT}")
+    print(f"job      {JOB_PATH.relative_to(ROOT)}")
+    for key in ("script", "scene", "out", "frames", "phase"):
+        if key in job:
+            print(f"{key:8} {job[key]}")
+    if job.get("env"):
+        print(f"{'env':8} {job['env']}")
+    print(f"{'guard':8} {guard_path() or 'missing — render/preflight will refuse'}")
+    out = job.get("out")
+    if isinstance(out, str):
+        target = ROOT / out
+        if target.is_dir():
+            n = len([p for p in target.iterdir() if p.is_file()])
+            print(f"{'output':8} {n} file(s) in {out}")
+        else:
+            print(f"{'output':8} {out} (not created yet)")
+    return 0
+
+
+def cmd_build(job: dict) -> int:
+    """Headless script run. No frames to watch, so no guard — but a latch that
+    kills unmarked background Blender would kill this too, so mark it and bound
+    it ourselves."""
+    require_file(job, "script", ".py")
+    env = job_env(job, {"RENDER_GUARD_PHASE": str(job.get("phase") or "draft")})
+    timeout = float(job.get("build_timeout_s", BUILD_TIMEOUT_S))
+    return run([BLENDER, "-b", "-noaudio", "--python",
+                str(require_file(job, "script", ".py"))], env, timeout=timeout)
+
+
+def cmd_render(job: dict) -> int:
+    require_file(job, "scene", ".blend")
+    argv = blender_argv(job)
+    start, end = frame_range(job)
+    out = job.get("out")
+    if out:
+        target = confine(out, "job.out")
+        target.mkdir(parents=True, exist_ok=True)
+        argv += ["-o", str(target) + os.sep]
+    argv += ["-s", str(start), "-e", str(end), "-a"]
+    return guarded(argv, job, str(job.get("phase") or "draft"),
+                   frames=end - start + 1)
+
+
+def cmd_preflight(job: dict) -> int:
+    require_file(job, "scene", ".blend")
+    argv = blender_argv(job)
+    frame = job.get("preflight_frame") or job.get("frames") or 1
+    if isinstance(frame, str) and "-" in frame:
+        frame = frame.split("-", 1)[0]
+    if isinstance(frame, list):
+        frame = frame[0]
+    out = job.get("out")
+    if out:
+        target = confine(out, "job.out")
+        target.mkdir(parents=True, exist_ok=True)
+        argv += ["-o", str(target) + os.sep]
+    argv += ["-f", str(int(frame))]
+    return guarded(argv, job, str(job.get("preflight_phase") or "phase0"), frames=1)
+
+
+def cmd_clean(job: dict) -> int:
+    out = job.get("out")
+    if not out:
+        raise JobError("job.out is required for clean")
+    target = confine(out, "job.out")
+    if target == ROOT:
+        raise JobError("refusing to clean the project root")
+    if not target.exists():
+        print(f"nothing to clean: {out} does not exist")
+        return 0
+    for path in sorted(target.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        print(f"remove {path.relative_to(ROOT)}")
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+        elif path.exists():
+            path.unlink()
+    return 0
+
+
+HANDLERS = {"status": cmd_status, "build": cmd_build, "render": cmd_render,
+            "preflight": cmd_preflight, "clean": cmd_clean}
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2 or argv[1] not in VERBS:
+        print(USAGE)
+        return 2
+    try:
+        job = load_job()
+        return HANDLERS[argv[1]](job)
+    except JobError as exc:
+        print(f"bt: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

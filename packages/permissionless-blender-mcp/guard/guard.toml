@@ -1,0 +1,28 @@
+# Deterministic render limits — enforced by render/guard.py, not by judgement.
+# Every render goes through the guard; the guard kills the job and exits non-zero
+# when a limit is broken. Editing this file is the only way to change a cap.
+
+[phases]
+# Seconds per frame. This is the iteration-speed lever: a cheap phase exists so
+# you can look at motion and framing in seconds and only pay for lookdev once it
+# is worth it. Scale per your resolution/engine (these assume 512x512 Cycles CPU
+# 24spp).
+phase0 = 5.0     # layout / greybox / wireframe — iterate freely
+draft  = 45.0    # lookdev, test stills, physics sweeps
+final  = 90.0    # full production pass (2x draft)
+
+[guard]
+# kill when one frame runs longer than cap * overrun_factor
+overrun_factor = 1.25
+# allowance before the first frame appears: app launch, blend load AND a particle
+# sim prime (Cycles stills need ~250 s of sim before frame 240 can render)
+startup_s = 900.0
+# fraction of the machine the render may use (throttle.apply honours this)
+threads_pct = 0.8
+# taskpolicy -b (background QoS) plus nice -n 10
+deprioritise = true
+# watch this dir for completed frames unless --frames-dir is passed
+frames_dir = "frames_out"
+poll_s = 0.5
+# where the machine-readable verdict goes
+report = "render/guard_report.json"

@@ -80,11 +80,54 @@ node --test test/*.test.js
 
 The suite builds a throwaway project with a stand-in `bin/bt`, so it never touches
 Blender: it covers the tool list, job round-trip, status, detached build → `bt_watch`
-verdict, the path-escape refusal, frame-gap auditing and encode validation.
+verdict, the path-escape refusal, frame-gap auditing, encode validation, and the
+shipped guard killing a job that overruns its cap.
+
+## Iteration caps: the guard
+
+Tools alone make Blender *reachable*; they do not make it *fast to iterate on*. That
+is the guard, and it ships here because a render pipeline without caps quietly
+turns every "is this better?" into a 40-minute answer.
+
+```
+guard/guard.py            wraps a render: per-frame cap, CPU share, startup allowance,
+                          kills the process group on overrun (exit 3) or no first
+                          frame (exit 4), writes render/guard_report.json
+guard/guard.toml          the caps — phase0 5 s, draft 45 s, final 90 s per frame
+guard/latchd.py           launchd daemon: kills any *unmarked* background Blender
+guard/install_latchd.py   installs/removes/stats that daemon (label per project)
+```
+
+The three phases are the iteration ladder: `phase0` greybox in seconds to check
+framing and motion, `draft` stills for lookdev, `final` for the pass. Raise a cap
+in `guard.toml` when the work genuinely needs it; never bypass the wrapper.
+
+**The trap this exists to prevent:** the latch kills background Blender without
+`RENDER_GUARD_PHASE` in its environment, and a *build* is background Blender too.
+A build that skips the guard therefore dies at ~50 s with no traceback, and bakes
+silently never save. `examples/bt` exports the marker for builds and bounds them
+with `build_timeout_s`; that is the shape to copy.
+
+```sh
+cp examples/bt bin/bt && chmod +x bin/bt
+cp -r guard .                            # guard.py + guard.toml + latchd
+python3 guard/install_latchd.py          # optional: kill unmarked background Blender
+bt preflight                             # one frame; compare its time to the cap
+```
+
+## For agents
+
+`skills/permissionless-blender/SKILL.md` is a ready skill: when to use `bt_*`
+instead of a shell, the write-job → start → watch cadence, the "don't re-run to
+check" rule, and what each failure means. Install it where your agent looks:
+
+```sh
+ln -s "$PWD/skills/permissionless-blender" ~/.config/opencode/skills/permissionless-blender
+```
 
 ## Reference runner
 
-`runcycle/bin/bt` is the implementation this was written against: five verbs, no
-arguments, every path confined, and a `render/guard.py` + latch daemon behind the
-render verbs. Any runner with the same five verbs works — that is the whole
-contract.
+`examples/bt` is a complete five-verb runner (status/build/render/preflight/clean):
+argv lists only, every job path confined, builds latch-marked and timeout-bounded,
+renders routed through `guard/guard.py`. Any runner with the same five verbs works
+— that is the whole contract; `docs/adopting-bt.md` is the long version.
