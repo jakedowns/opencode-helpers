@@ -22,6 +22,7 @@ const HINT = Object.freeze({ size: 12, color: "text-weak" });
 const MUTED = Object.freeze({ size: 11.5, color: "text-weaker" });
 const BIRD = Object.freeze({ size: 11.5, color: "text-weak" });
 const HEADING = Object.freeze({ size: 15, weight: "semibold" });
+const PATH = Object.freeze({ size: 11, mono: true, selectable: true, truncate: true });
 
 /** A sign-in the panel can't do by itself, so it asks for a cookie instead of failing. */
 class SignInRequired extends Error {
@@ -1009,14 +1010,8 @@ module.exports = plugin.defineWindow((ctx) => {
                 children.push(ui.divider({}));
 
                 children.push(
-                    ui.text("Session " + (sessionId || props.sessionId), {
-                        size: 11,
-                        color: "text-weak",
-                        mono: true,
-                        selectable: true,
-                        truncate: true,
-                    }),
-                    ui.text(props.directory, { size: 11, color: "text-weaker", mono: true, selectable: true, truncate: true }),
+                    ui.text("Session " + (sessionId || props.sessionId), PATH, { color: "text-weak" }),
+                    ui.text(props.directory, PATH, { color: "text-weaker" }),
                 );
 
                 if (signedIn) {
