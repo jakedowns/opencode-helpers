@@ -18,6 +18,9 @@ const MUTED = Object.freeze({ size: 11.5, color: "text-weak" });
 const NAME = Object.freeze({ size: 13, weight: "semibold" });
 const BADGE = Object.freeze({ size: 10.5, color: "text-weak" });
 const LABEL = Object.freeze({ size: 11, color: "text-weaker", w: 40 });
+// The swatch square, frozen: only its fill changes, laid over as a second object.
+const SWATCH = Object.freeze({ w: 18, h: 18, radius: 5 });
+const SWATCHES_ROW = Object.freeze({ gap: 4, align: "center" });
 
 /**
  * ThemeSeeds' fields, in the order every swatch row reads.
@@ -61,15 +64,12 @@ module.exports = plugin.defineWindow((ctx) => {
         const children = [];
         for (const entry of SWATCHES) {
             children.push(
-                ui.box({
-                    w: 18,
-                    h: 18,
-                    radius: 5,
+                ui.box(SWATCH, {
                     fill: ui.hex(entry.pick(seeds)),
                 })
             );
         }
-        return ui.row({ gap: 4, align: "center" }, children);
+        return ui.row(SWATCHES_ROW, children);
     }
 
     /** @param {Palette} palette */
