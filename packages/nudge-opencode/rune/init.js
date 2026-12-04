@@ -48,6 +48,9 @@ const WEAK = Object.freeze({ size: 12, color: "text-weak" });
 const TINY = Object.freeze({ size: 11, color: "text-weaker" });
 const CAPTION = Object.freeze({ size: 11, color: "text-faint" });
 const MONO = Object.freeze({ size: 11, color: "text-weak" });
+const EVENT_NAME = Object.freeze({ size: 11, weight: "semibold" });
+const EVENT_SUMMARY = Object.freeze({ size: 11, color: "text-weak", grow: 1, truncate: true });
+const EVENT_BODY = Object.freeze({ size: 11, color: "text-weak", wrap: true });
 
 /** @type {Record<string, SemanticToken>} */
 const TONE = {
@@ -863,7 +866,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 const delayedNote = delayed ? " · delayed" : "";
                 /** @type {UiNode[]} */
                 const header = [
-                    ui.text(data ? data.engine : "loading", { size: 12, color: "text-weak" }),
+                    ui.text(data ? data.engine : "loading", WEAK),
                     ui.text(
                         data
                             ? `${data.fires} fires · ${data.counts.nudge || 0} logged${delayedNote}`
@@ -1086,21 +1089,25 @@ module.exports = plugin.defineWindow((ctx) => {
                                     })
                                 );
                             }
+                            const summary = eventSummary(event);
                             first.push(
-                                ui.text(name !== "" ? name : "event", {
-                                    size: 11,
-                                    weight: "semibold",
+                                ui.text(name !== "" ? name : "event", EVENT_NAME, {
                                     color: TONE[severityTone(textOf(event.severity))] || "text-base",
                                 })
                             );
                             first.push(
-                                ui.text(eventSummary(event), {
-                                    size: 11,
-                                    color: "text-weak",
-                                    grow: 1,
-                                    truncate: true,
-                                    help: textOf(event.id) !== "" ? eventSummary(event) : undefined,
-                                })
+                                ui.text(
+                                    summary,
+                                    textOf(event.id) !== ""
+                                        ? {
+                                              size: 11,
+                                              color: "text-weak",
+                                              grow: 1,
+                                              truncate: true,
+                                              help: summary,
+                                          }
+                                        : EVENT_SUMMARY
+                                )
                             );
                             const at = eventMs(event);
                             if (at !== null) {
@@ -1110,7 +1117,7 @@ module.exports = plugin.defineWindow((ctx) => {
                             const rowChildren = [ui.row({ gap: 6, align: "center", w: "full" }, first)];
                             const body = eventText(event);
                             if (body !== "") {
-                                rowChildren.push(ui.text(body, { size: 11, color: "text-weak", wrap: true }));
+                                rowChildren.push(ui.text(body, EVENT_BODY));
                             }
                             children.push(
                                 ui.col({ key: `event-${index}`, gap: 2, py: 5, w: "full" }, rowChildren)
