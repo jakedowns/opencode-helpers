@@ -36,7 +36,7 @@ buffer and uploaded with `Images.UpdateRgba`:
 | Blocks | `physics.js` | the OpenCode E as simulated blocks: gravity, walls, restitution, pairwise collisions, sleeping bodies, pop-the-guy |
 | Bevel | `lighting.js` | tiles whose face shading, rim highlights and specular dot follow the pointer |
 | Cube | `cube.js` | six coloured faces at 0.5 alpha, perspective-projected and sorted back to front |
-| Displacement | `displacement.js`, `texture.js` | an image texture under a 256×160 wave field; click drops a stone, ripples superpose, damp at 0.995 and reflect at the edges (jquery.ripples defaults) |
+| Displacement | `displacement.js`, `texture.js` | a white-to-black gradient with a colorful 8px grid, under a 128×80 wave field rendered at 128×80; click drops a stone into a trough, ripples superpose, damp like jquery.ripples and reflect at the edges (jquery.ripples defaults) |
 
 Below the field: seven short programmes (`demos.js`) that run in the plugin's own VM and print
 what they return, and a row of Rune surfaces (toast, terminal, settings, close panel).

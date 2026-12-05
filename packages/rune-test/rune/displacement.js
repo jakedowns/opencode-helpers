@@ -1,7 +1,8 @@
 "use strict";
-// Displacement: an image texture under a 256x160 height/velocity wave field, rasterised as a
+// Displacement: an image texture under a 128x80 height/velocity wave field, rasterised as a
 // software fragment shader. The defaults mirror sirxemic/jquery.ripples:
-// resolution 256, dropRadius 20, perturbance 0.03, update `g += (avg-r)*2; g *= 0.995`,
+// resolution 256 (grid scaled to 128 for PS), dropRadius 20 (scaled to 10), perturbance 0.03,
+// update `g += (avg-r)*2; g *= 0.995`,
 // offset from cross(dy, dx), and CLAMP_TO_EDGE sampling so waves reflect at the edges.
 // Clicks add drops; the wave equation superposes them, so overlapping ripples interfere.
 
@@ -12,17 +13,19 @@ const MAX = Math.max;
 const ABS = Math.abs;
 const PI = Math.PI;
 
-const SIM_W = 256;
-const SIM_H = 160;
+// 128x80 over a 160x100 output keeps the reference's 1.25 screen-px-per-cell speed at
+// 60 Hz, while the PS paint is a quarter of the original 320x200 pixels.
+const SIM_W = 128;
+const SIM_H = 80;
 const CELLS = SIM_W * SIM_H;
-const TEX_W = 160;
-const TEX_H = 100;
-const DROP_RADIUS = 20; // jquery.ripples default, in 256-resolution cells
+const TEX_W = 128;
+const TEX_H = 80;
+const DROP_RADIUS = 10; // jquery.ripples' 20 at 256, scaled to this 128 grid
 const DROP_STRENGTH = 0.14; // the mouse-down "big" drop
 const PERTURBANCE = 0.03;
-const DAMPING = 0.995;
+const DAMPING = 0.990025; // 0.995 per 60 Hz frame, squared for this 30 Hz update
 const WAVE = 2.0;
-const STEP = 1 / 60;
+const STEP = 1 / 30; // one 128-grid cell per update keeps the 1.25px/cell display speed
 
 /**
  * @typedef {Object} Stage
@@ -135,7 +138,8 @@ function makeStage(width, height) {
                 }
                 const t = 1 - SQRT(d2) / radius;
                 const d = 0.5 - Math.cos(t * PI) * 0.5;
-                read[(y * SIM_W + x) * 2] += d * DROP_STRENGTH;
+                // A tap pushes the surface down: start at a trough, let the wave rebound.
+                read[(y * SIM_W + x) * 2] -= d * DROP_STRENGTH;
             }
         }
         active = true;
@@ -253,29 +257,12 @@ function makeStage(width, height) {
                     su = MIN(1, MAX(0, su));
                     sv = MIN(1, MAX(0, sv));
 
-                    const fx = su * texMaxX;
-                    const fy = sv * texMaxY;
-                    let ix = FLOOR(fx);
-                    let iy = FLOOR(fy);
-                    if (ix >= TEX_W - 1) {
-                        ix = TEX_W - 2;
-                    }
-                    if (iy >= TEX_H - 1) {
-                        iy = TEX_H - 2;
-                    }
-                    const ax = fx - ix;
-                    const ay = fy - iy;
-                    const t00 = (iy * TEX_W + ix) * 4;
-                    const t10 = t00 + 4;
-                    const t01 = t00 + TEX_W * 4;
-                    const t11 = t01 + 4;
-                    const w00 = (1 - ax) * (1 - ay);
-                    const w10 = ax * (1 - ay);
-                    const w01 = (1 - ax) * ay;
-                    const w11 = ax * ay;
-                    const red = TEXTURE[t00] * w00 + TEXTURE[t10] * w10 + TEXTURE[t01] * w01 + TEXTURE[t11] * w11;
-                    const green = TEXTURE[t00 + 1] * w00 + TEXTURE[t10 + 1] * w10 + TEXTURE[t01 + 1] * w01 + TEXTURE[t11 + 1] * w11;
-                    const blue = TEXTURE[t00 + 2] * w00 + TEXTURE[t10 + 2] * w10 + TEXTURE[t01 + 2] * w01 + TEXTURE[t11 + 2] * w11;
+                    const ix = MIN(TEX_W - 1, MAX(0, FLOOR(su * texMaxX)));
+                    const iy = MIN(TEX_H - 1, MAX(0, FLOOR(sv * texMaxY)));
+                    const texel = (iy * TEX_W + ix) * 4;
+                    const red = TEXTURE[texel];
+                    const green = TEXTURE[texel + 1];
+                    const blue = TEXTURE[texel + 2];
 
                     let light = ox * lightX + oy * lightY;
                     if (light < 0) {

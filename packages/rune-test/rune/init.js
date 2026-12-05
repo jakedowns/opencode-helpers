@@ -23,6 +23,8 @@ const demos = require("./demos");
 
 const SURFACE_W = 320;
 const SURFACE_H = 200;
+const DISPLACEMENT_W = 128;
+const DISPLACEMENT_H = 80;
 const SLIDER_W = 240;
 const SLIDER_H = 16;
 
@@ -77,14 +79,14 @@ const BODY = Object.freeze({ size: 11.5, color: "text-weak" });
 
 const VERSION = "1.0.0";
 // Bumped on every plugin edit: the panel's top line shows what actually loaded.
-const BUILD = "2026-12-05.9";
+const BUILD = "2026-12-05.12";
 
 /** @type {{ id: Mode, label: string, hint: string }[]} */
 const MODES = [
     { id: "blocks", label: "Blocks", hint: "Move the pointer to shove the loose blocks — no click needed; press one to knock it out of the E. Red while a block is simulated, blue once it sleeps. Pure JavaScript: gravity, walls, restitution and pairwise collisions, rasterised into a buffer." },
     { id: "bevel", label: "Bevel", hint: "Move the pointer: every tile's shading, rims and specular follow it. Hover a tile to heat it up — it ramps through a blackbody curve and lights the tiles around it." },
     { id: "cube", label: "Cube", hint: "Six coloured faces at 0.5 alpha, projected and sorted back to front, so the far side shows through the near one." },
-    { id: "displacement", label: "Displacement", hint: "Click the texture: a stone drops into a 256x160 wave field. Ripples refract the image, superpose, damp at 0.995 and reflect at the edges — sirxemic/jquery.ripples defaults (dropRadius 20, perturbance 0.03)." },
+    { id: "displacement", label: "Displacement", hint: "Click the texture: a stone drops into a 128x80 wave field, rendered at 128x80 and scaled. Ripples refract the image, superpose, damp like jquery.ripples (0.995 at 60 Hz) and reflect at the edges — sirxemic/jquery.ripples defaults (dropRadius 20, perturbance 0.03)." },
 ];
 
 // Cube internal resolutions. All three stages step together, so switching keeps the angle.
@@ -115,7 +117,7 @@ module.exports = plugin.defineWindow((ctx) => {
     /** @type {Bevel} */
     const bevel = lighting.new(SURFACE_W, SURFACE_H, resolve);
     /** @type {Stage} */
-    const displacementStage = displacement.new(SURFACE_W, SURFACE_H);
+    const displacementStage = displacement.new(DISPLACEMENT_W, DISPLACEMENT_H);
     /** @type {Stage[]} */
     const cubeStages = CUBE_SCALES.map((scale) => cube.new(
         Math.round(SURFACE_W * scale),
@@ -156,6 +158,7 @@ module.exports = plugin.defineWindow((ctx) => {
     /** @type {Mode} */
     let mode = "blocks";
     const surface = Images.CreateSurface(SURFACE_W, SURFACE_H);
+    const displacementSurface = Images.CreateSurface(DISPLACEMENT_W, DISPLACEMENT_H);
     let paused = false;
     let running = true;
     /** @type {string[]} */
@@ -269,17 +272,13 @@ module.exports = plugin.defineWindow((ctx) => {
                     paintNow = true;
                 }
             }
-            const target = mode === "cube" ? cubeSurfaces[cubeScaleIndex] : surface;
+            const target = mode === "cube" ? cubeSurfaces[cubeScaleIndex] : mode === "displacement" ? displacementSurface : surface;
             if (paintNow && target != null) {
                 paintNow = false;
-                const scale = mode === "cube" ? CUBE_SCALES[cubeScaleIndex] : 1;
+                const targetW = mode === "cube" ? Math.round(SURFACE_W * CUBE_SCALES[cubeScaleIndex]) : mode === "displacement" ? DISPLACEMENT_W : SURFACE_W;
+                const targetH = mode === "cube" ? Math.round(SURFACE_H * CUBE_SCALES[cubeScaleIndex]) : mode === "displacement" ? DISPLACEMENT_H : SURFACE_H;
                 const painted = System.Now();
-                Images.UpdateRgba(
-                    target,
-                    stage.paint(),
-                    Math.round(SURFACE_W * scale),
-                    Math.round(SURFACE_H * scale),
-                );
+                Images.UpdateRgba(target, stage.paint(), targetW, targetH);
                 paintMs = System.Now() - painted;
             } else if (paintNow) {
                 paintNow = false;
@@ -351,7 +350,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 );
                 children.push(ui.row({ gap: 6, wrap: true }, switcher));
 
-                const fieldImage = mode === "cube" ? cubeSurfaces[cubeScaleIndex] : surface;
+                const fieldImage = mode === "cube" ? cubeSurfaces[cubeScaleIndex] : mode === "displacement" ? displacementSurface : surface;
                 if (fieldImage != null) {
                     children.push(
                         ui.surface({
