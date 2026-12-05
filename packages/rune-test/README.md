@@ -10,7 +10,10 @@ A test bench for OpenCode in **both** desktops, from one package:
 | --- | --- | --- | --- | --- |
 | Electron | OpenCode desktop 2.4.x | `src/` (Solid + TS) | `dist/gui-experimental.cjs` | [`1912969`](https://github.com/jakedowns/opencode-helpers/commit/1912969) |
 | Rune — Luau | OpenCode (Rune), the Rust app | `rune/*.luau` | a plugin folder, **no longer loaded** | [`1912969`](https://github.com/jakedowns/opencode-helpers/commit/1912969) |
-| Rune — PsychoScript | OpenCode (Rune) `dev-1391` and later | `rune/*.js`, contract 1.15 | a plugin folder — the build Rune loads today | working tree — not yet committed (add the hash here once the port lands) |
+| Rune — PsychoScript | OpenCode (Rune) `dev-1391` and later | `rune/*.js`, contract 1.15 | a plugin folder — the build Rune loads today | [`1473b43`](https://github.com/jakedowns/opencode-helpers/commit/1473b43) |
+
+The measured Electron-vs-Rune stage results, build numbers and the VM/renderer changes are in
+[`BENCHMARK.md`](BENCHMARK.md).
 
 They exist side by side because Rune does not load Electron `gui-experimental` bundles at all
 ([anomalyco/opencode-rune#1633](https://github.com/anomalyco/opencode-rune/issues/1633)): the
