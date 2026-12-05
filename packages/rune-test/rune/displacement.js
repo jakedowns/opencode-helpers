@@ -1,0 +1,297 @@
+"use strict";
+// Displacement: an image texture under a 256x160 height/velocity wave field, rasterised as a
+// software fragment shader. The defaults mirror sirxemic/jquery.ripples:
+// resolution 256, dropRadius 20, perturbance 0.03, update `g += (avg-r)*2; g *= 0.995`,
+// offset from cross(dy, dx), and CLAMP_TO_EDGE sampling so waves reflect at the edges.
+// Clicks add drops; the wave equation superposes them, so overlapping ripples interfere.
+
+const SQRT = Math.sqrt;
+const FLOOR = Math.floor;
+const MIN = Math.min;
+const MAX = Math.max;
+const ABS = Math.abs;
+const PI = Math.PI;
+
+const SIM_W = 256;
+const SIM_H = 160;
+const CELLS = SIM_W * SIM_H;
+const TEX_W = 160;
+const TEX_H = 100;
+const DROP_RADIUS = 20; // jquery.ripples default, in 256-resolution cells
+const DROP_STRENGTH = 0.14; // the mouse-down "big" drop
+const PERTURBANCE = 0.03;
+const DAMPING = 0.995;
+const WAVE = 2.0;
+const STEP = 1 / 60;
+
+/**
+ * @typedef {Object} Stage
+ * @property {(dt: number) => boolean} step
+ * @property {() => Uint8Array} paint
+ * @property {(nx: number, ny: number) => void} pointerDown
+ * @property {(nx: number, ny: number) => void} pointerMove
+ * @property {() => void} pointerUp
+ */
+
+/**
+ * Base64 to bytes: the cached texture is a JS string so the plugin needs no filesystem.
+ * @param {string} text
+ * @returns {Uint8Array}
+ */
+function decode(text) {
+    const out = new Uint8Array((text.length * 3) >> 2);
+    let at = 0;
+    let buffer = 0;
+    let bits = 0;
+    for (let i = 0; i < text.length; i += 1) {
+        const code = text.charCodeAt(i);
+        let value;
+        if (code >= 65 && code <= 90) {
+            value = code - 65;
+        } else if (code >= 97 && code <= 122) {
+            value = code - 97 + 26;
+        } else if (code >= 48 && code <= 57) {
+            value = code - 48 + 52;
+        } else if (code === 43) {
+            value = 62;
+        } else if (code === 47) {
+            value = 63;
+        } else {
+            continue;
+        }
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[at] = (buffer >> bits) & 255;
+            at += 1;
+        }
+    }
+    return out.subarray(0, at);
+}
+
+/**
+ * A gradient fallback, so the stage still draws if the texture module is missing.
+ * @returns {Uint8Array}
+ */
+function fallback() {
+    const data = new Uint8Array(TEX_W * TEX_H * 4);
+    for (let y = 0; y < TEX_H; y += 1) {
+        for (let x = 0; x < TEX_W; x += 1) {
+            const at = (y * TEX_W + x) * 4;
+            data[at] = 80 + x;
+            data[at + 1] = 50 + y * 2;
+            data[at + 2] = 190 - x;
+            data[at + 3] = 255;
+        }
+    }
+    return data;
+}
+
+const RAW = require("./texture");
+const TEXTURE = (() => {
+    const data = decode(RAW);
+    return data.length === TEX_W * TEX_H * 4 ? data : fallback();
+})();
+
+/**
+ * @param {number} width
+ * @param {number} height
+ * @returns {Stage}
+ */
+function makeStage(width, height) {
+    const frame = new Uint8Array(width * height * 4);
+    const words = new Uint32Array(frame.buffer);
+    const cells = CELLS * 2;
+    let read = new Float32Array(cells);
+    let write = new Float32Array(cells);
+    let active = false;
+    let accumulator = 0;
+
+    /** @param {number} x @param {number} y @returns {number} */
+    function heightAt(x, y) {
+        const cx = x < 0 ? 0 : (x >= SIM_W ? SIM_W - 1 : x);
+        const cy = y < 0 ? 0 : (y >= SIM_H ? SIM_H - 1 : y);
+        return read[(cy * SIM_W + cx) * 2];
+    }
+
+    /** @param {number} nx @param {number} ny */
+    function drop(nx, ny) {
+        const cx = nx * SIM_W;
+        const cy = ny * SIM_H;
+        const radius = DROP_RADIUS;
+        const r2 = radius * radius;
+        const x0 = MAX(0, FLOOR(cx - radius));
+        const x1 = MIN(SIM_W - 1, FLOOR(cx + radius));
+        const y0 = MAX(0, FLOOR(cy - radius));
+        const y1 = MIN(SIM_H - 1, FLOOR(cy + radius));
+        for (let y = y0; y <= y1; y += 1) {
+            const dy = y - cy;
+            for (let x = x0; x <= x1; x += 1) {
+                const dx = x - cx;
+                const d2 = dx * dx + dy * dy;
+                if (d2 > r2) {
+                    continue;
+                }
+                const t = 1 - SQRT(d2) / radius;
+                const d = 0.5 - Math.cos(t * PI) * 0.5;
+                read[(y * SIM_W + x) * 2] += d * DROP_STRENGTH;
+            }
+        }
+        active = true;
+        accumulator = 0;
+    }
+
+    function update() {
+        let peak = 0;
+        const current = read;
+        const next = write;
+        for (let y = 0; y < SIM_H; y += 1) {
+            const ym = y > 0 ? y - 1 : 0;
+            const yp = y < SIM_H - 1 ? y + 1 : SIM_H - 1;
+            const row = y * SIM_W;
+            const rowM = ym * SIM_W;
+            const rowP = yp * SIM_W;
+            for (let x = 0; x < SIM_W; x += 1) {
+                const xm = x > 0 ? x - 1 : 0;
+                const xp = x < SIM_W - 1 ? x + 1 : SIM_W - 1;
+                const at = (row + x) * 2;
+                const h = current[at];
+                const average = (
+                    current[(row + xm) * 2] +
+                    current[(row + xp) * 2] +
+                    current[(rowM + x) * 2] +
+                    current[(rowP + x) * 2]
+                ) * 0.25;
+                let velocity = current[at + 1] + (average - h) * WAVE;
+                velocity *= DAMPING;
+                const heightNow = h + velocity;
+                next[at] = heightNow;
+                next[at + 1] = velocity;
+                const ah = ABS(heightNow);
+                const av = ABS(velocity);
+                if (ah > peak) {
+                    peak = ah;
+                }
+                if (av > peak) {
+                    peak = av;
+                }
+            }
+        }
+        read = next;
+        write = current;
+        if (peak < 0.00001) {
+            active = false;
+            read.fill(0);
+            write.fill(0);
+        }
+    }
+
+    return {
+        /** @param {number} dt @returns {boolean} */
+        step(dt) {
+            if (!active) {
+                return false;
+            }
+            accumulator += MIN(dt, 0.1);
+            let updates = 0;
+            while (accumulator >= STEP && updates < 2) {
+                update();
+                accumulator -= STEP;
+                updates += 1;
+            }
+            // Paint the last clearing update too, so the texture settles flat.
+            return updates > 0 || active;
+        },
+
+        /** @param {number} nx @param {number} ny */
+        pointerDown(nx, ny) {
+            drop(nx, ny);
+        },
+
+        pointerMove() {},
+
+        pointerUp() {},
+
+        paint() {
+            const invW = 1 / width;
+            const invH = 1 / height;
+            const dx = 1 / SIM_W;
+            const dy = 1 / SIM_H;
+            const lightLength = SQRT(0.6 * 0.6 + 1);
+            const lightX = -0.6 / lightLength;
+            const lightY = 1 / lightLength;
+            const texMaxX = TEX_W - 1;
+            const texMaxY = TEX_H - 1;
+            let at = 0;
+            for (let y = 0; y < height; y += 1) {
+                const v = y * invH;
+                const sy = v * SIM_H;
+                const sy0 = MIN(SIM_H - 2, MAX(0, FLOOR(sy)));
+                for (let x = 0; x < width; x += 1) {
+                    const u = x * invW;
+                    const sx = u * SIM_W;
+                    const sx0 = MIN(SIM_W - 2, MAX(0, FLOOR(sx)));
+                    const base = (sy0 * SIM_W + sx0) * 2;
+                    const h = read[base];
+                    const hX = read[base + 2];
+                    const hY = read[base + SIM_W * 2];
+
+                    const crossX = -dy * (hX - h);
+                    const crossY = dy * dx;
+                    const crossZ = -dx * (hY - h);
+                    const length = SQRT(crossX * crossX + crossY * crossY + crossZ * crossZ);
+                    let ox = 0;
+                    let oy = 0;
+                    if (length > 0) {
+                        ox = -crossX / length;
+                        oy = -crossZ / length;
+                    }
+
+                    let su = u + ox * PERTURBANCE;
+                    let sv = v + oy * PERTURBANCE;
+                    su = MIN(1, MAX(0, su));
+                    sv = MIN(1, MAX(0, sv));
+
+                    const fx = su * texMaxX;
+                    const fy = sv * texMaxY;
+                    let ix = FLOOR(fx);
+                    let iy = FLOOR(fy);
+                    if (ix >= TEX_W - 1) {
+                        ix = TEX_W - 2;
+                    }
+                    if (iy >= TEX_H - 1) {
+                        iy = TEX_H - 2;
+                    }
+                    const ax = fx - ix;
+                    const ay = fy - iy;
+                    const t00 = (iy * TEX_W + ix) * 4;
+                    const t10 = t00 + 4;
+                    const t01 = t00 + TEX_W * 4;
+                    const t11 = t01 + 4;
+                    const w00 = (1 - ax) * (1 - ay);
+                    const w10 = ax * (1 - ay);
+                    const w01 = (1 - ax) * ay;
+                    const w11 = ax * ay;
+                    const red = TEXTURE[t00] * w00 + TEXTURE[t10] * w10 + TEXTURE[t01] * w01 + TEXTURE[t11] * w11;
+                    const green = TEXTURE[t00 + 1] * w00 + TEXTURE[t10 + 1] * w10 + TEXTURE[t01 + 1] * w01 + TEXTURE[t11 + 1] * w11;
+                    const blue = TEXTURE[t00 + 2] * w00 + TEXTURE[t10 + 2] * w10 + TEXTURE[t01 + 2] * w01 + TEXTURE[t11 + 2] * w11;
+
+                    let light = ox * lightX + oy * lightY;
+                    if (light < 0) {
+                        light = 0;
+                    }
+                    const specular = light * light * light * light * 255;
+                    const r = MIN(255, MAX(0, red + specular)) | 0;
+                    const g = MIN(255, MAX(0, green + specular)) | 0;
+                    const b = MIN(255, MAX(0, blue + specular)) | 0;
+                    words[at] = (r | (g << 8) | (b << 16) | 0xff000000) >>> 0;
+                    at += 1;
+                }
+            }
+            return frame;
+        },
+    };
+}
+
+module.exports = { new: makeStage };

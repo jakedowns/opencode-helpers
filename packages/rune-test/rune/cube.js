@@ -179,7 +179,10 @@ function fillQuad(width, height, quad, color, alpha, words) {
  * @param {number} height
  * @returns {Stage}
  */
-function makeStage(width, height) {
+function makeStage(width, height, cameraScale = 1) {
+    // Keep the cube's screen-relative size at every render resolution: the focal length
+    // scales with the buffer, so the camera zooms out exactly as the buffer shrinks.
+    const focal = FOCAL * cameraScale;
     const frame = new Uint8Array(width * height * 4);
     const words = new Uint32Array(frame.buffer);
     let rx = 0.42;
@@ -221,7 +224,7 @@ function makeStage(width, height) {
                 const y1 = v[1] * cosX - z1 * sinX;
                 const z2 = v[1] * sinX + z1 * cosX;
                 const depth = z2 + CAMERA;
-                const scale = FOCAL / depth;
+                const scale = focal / depth;
                 px[i] = width / 2 + x1 * scale;
                 py[i] = height / 2 + y1 * scale;
                 depths[i] = depth;

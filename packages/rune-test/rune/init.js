@@ -1,11 +1,12 @@
 "use strict";
 // Rune test bench: a side panel that puts JavaScript where you can see it.
 //
-//   Three stages, one surface:
-//     Blocks  the OpenCode E as simulated blocks; press, shove, pop the guy out of it
-//     Bevel   tiles lit from the pointer, with sliders for the light and the bevel depth;
-//             hover a tile and it heats up along a blackbody ramp and lights its neighbours
-//     Cube    six coloured faces at half alpha, rotating in perspective
+//   Four stages, one surface:
+//     Blocks        the OpenCode E as simulated blocks; press, shove, pop the guy out of it
+//     Bevel         tiles lit from the pointer, with sliders for the light and the bevel depth;
+//                   hover a tile and it heats up along a blackbody ramp and lights its neighbours
+//     Cube          six coloured faces at half alpha, rotating in perspective
+//     Displacement  an image texture over a wave field; click to drop a stone
 //   Each frame is rasterised in JavaScript into an RGBA buffer and uploaded with
 //   Images.UpdateRgba, so the whole thing is one code path: buffers in, pixels out.
 //
@@ -16,6 +17,7 @@ const ui = require("@opencode/ui");
 const physics = require("./physics");
 const lighting = require("./lighting");
 const cube = require("./cube");
+const displacement = require("./displacement");
 const sliders = require("./slider");
 const demos = require("./demos");
 
@@ -29,7 +31,7 @@ const WEAK = Object.freeze({ size: 11, color: "text-weak" });
 /** @type {UiTextProps} */
 const BODY = Object.freeze({ size: 11.5, color: "text-weak" });
 
-/** @typedef {"blocks" | "bevel" | "cube"} Mode */
+/** @typedef {"blocks" | "bevel" | "cube" | "displacement"} Mode */
 
 /**
  * @typedef {Object} Stage
@@ -61,6 +63,7 @@ const BODY = Object.freeze({ size: 11.5, color: "text-weak" });
  * @property {(nx: number, ny: number) => void} pointerMove
  * @property {() => void} pointerUp
  * @property {(lightSize: number, falloff: number, bevel: number) => void} configure
+ * @property {() => boolean} resetShatter
  */
 
 /**
@@ -74,13 +77,14 @@ const BODY = Object.freeze({ size: 11.5, color: "text-weak" });
 
 const VERSION = "1.0.0";
 // Bumped on every plugin edit: the panel's top line shows what actually loaded.
-const BUILD = "2026-12-05.5";
+const BUILD = "2026-12-05.9";
 
 /** @type {{ id: Mode, label: string, hint: string }[]} */
 const MODES = [
     { id: "blocks", label: "Blocks", hint: "Move the pointer to shove the loose blocks — no click needed; press one to knock it out of the E. Red while a block is simulated, blue once it sleeps. Pure JavaScript: gravity, walls, restitution and pairwise collisions, rasterised into a buffer." },
     { id: "bevel", label: "Bevel", hint: "Move the pointer: every tile's shading, rims and specular follow it. Hover a tile to heat it up — it ramps through a blackbody curve and lights the tiles around it." },
     { id: "cube", label: "Cube", hint: "Six coloured faces at 0.5 alpha, projected and sorted back to front, so the far side shows through the near one." },
+    { id: "displacement", label: "Displacement", hint: "Click the texture: a stone drops into a 256x160 wave field. Ripples refract the image, superpose, damp at 0.995 and reflect at the edges — sirxemic/jquery.ripples defaults (dropRadius 20, perturbance 0.03)." },
 ];
 
 // Cube internal resolutions. All three stages step together, so switching keeps the angle.
@@ -110,10 +114,13 @@ module.exports = plugin.defineWindow((ctx) => {
     const blocks = physics.new(SURFACE_W, SURFACE_H, 24, resolve);
     /** @type {Bevel} */
     const bevel = lighting.new(SURFACE_W, SURFACE_H, resolve);
+    /** @type {Stage} */
+    const displacementStage = displacement.new(SURFACE_W, SURFACE_H);
     /** @type {Stage[]} */
     const cubeStages = CUBE_SCALES.map((scale) => cube.new(
         Math.round(SURFACE_W * scale),
         Math.round(SURFACE_H * scale),
+        scale,
     ));
     /** @type {(ImageId | null)[]} */
     const cubeSurfaces = CUBE_SCALES.map((scale) => Images.CreateSurface(
@@ -132,6 +139,9 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         if (id === "cube") {
             return cubeStages[cubeScaleIndex];
+        }
+        if (id === "displacement") {
+            return displacementStage;
         }
         return blocks;
     }
@@ -423,6 +433,20 @@ module.exports = plugin.defineWindow((ctx) => {
                                 blocks.knockAll();
                                 paintNow = true;
                                 changed.Fire();
+                            }),
+                        })
+                    );
+                }
+                if (mode === "bevel") {
+                    controls.push(
+                        ui.button({
+                            text: "Reset shards",
+                            size: "small",
+                            onPress: view.Handler(() => {
+                                if (bevel.resetShatter()) {
+                                    paintNow = true;
+                                    changed.Fire();
+                                }
                             }),
                         })
                     );

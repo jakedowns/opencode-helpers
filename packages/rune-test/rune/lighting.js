@@ -2,6 +2,7 @@
 // Hoisted once: under an interpreter a Math.* call is a property lookup on a global object plus
 // a call, and in a per-pixel loop that is a large share of the cost.
 const FLOOR = Math.floor;
+const CEIL = Math.ceil;
 const SQRT = Math.sqrt;
 const MAX = Math.max;
 const MIN = Math.min;
@@ -27,6 +28,7 @@ const LOG = Math.log;
  * @property {(nx: number, ny: number) => void} pointerMove
  * @property {() => void} pointerUp
  * @property {(lightSize: number, falloff: number, bevel: number) => void} configure
+ * @property {() => boolean} resetShatter
  */
 
 const COLS = 4;
@@ -36,6 +38,17 @@ const LIGHT_Z = 130;
 const REACH = 150;
 const HEAT_UP = 1.1; // per second: about 0.91 s from cold to full
 const HEAT_DOWN = 0.45; // per second: about 2.22 s from full to cold
+
+// Shatter bits: a 3x3 jittered grid per tile, cached at launch, then loose physics boxes.
+const SHARD_COLS = 3;
+const SHARD_ROWS = 3;
+const SHARD_GRAVITY = 1400;
+const SHARD_RESTITUTION = 0.3;
+const SHARD_DAMPING = 0.998;
+const SHARD_SLEEP_SPEED = 10;
+const SHARD_SLEEP_AFTER = 0.35;
+const SHARD_IMPULSE = 150;
+const SHARD_RETURN_SECONDS = 0.45;
 
 /**
  * "#RRGGBB" as three channel values.
@@ -203,6 +216,140 @@ function pixel(color, alpha) {
  * @param {(token: SemanticToken | HexColor) => string} resolve
  * @returns {Stage}
  */
+let patternSeed = 0x9e3779b9;
+/** Deterministic launch-time RNG for the cached shatter patterns. */
+function patternRandom() {
+    patternSeed ^= patternSeed << 13;
+    patternSeed >>>= 0;
+    patternSeed ^= patternSeed >>> 17;
+    patternSeed ^= patternSeed << 5;
+    patternSeed >>>= 0;
+    return patternSeed / 4294967296;
+}
+
+/**
+ * A tile's cached shatter pattern: a jittered 3x3 grid of quads, each with local vertices
+ * (relative to the shard centroid), a bounding radius, a shade and a spin.
+ * @param {number} size
+ * @returns {{ cx: number, cy: number, local: Float64Array, radius: number, shade: number, spin: number }[]}
+ */
+function buildPattern(size) {
+    const nx = SHARD_COLS + 1;
+    const ny = SHARD_ROWS + 1;
+    const gx = new Float64Array(nx * ny);
+    const gy = new Float64Array(nx * ny);
+    const jitter = size * 0.13;
+    for (let row = 0; row < ny; row++) {
+        for (let col = 0; col < nx; col++) {
+            const edgeX = col === 0 || col === SHARD_COLS;
+            const edgeY = row === 0 || row === SHARD_ROWS;
+            gx[row * nx + col] = -size / 2 + (col / SHARD_COLS) * size + (edgeX ? 0 : (patternRandom() - 0.5) * 2 * jitter);
+            gy[row * nx + col] = -size / 2 + (row / SHARD_ROWS) * size + (edgeY ? 0 : (patternRandom() - 0.5) * 2 * jitter);
+        }
+    }
+    const out = [];
+    for (let row = 0; row < SHARD_ROWS; row++) {
+        for (let col = 0; col < SHARD_COLS; col++) {
+            const a = row * nx + col;
+            const b = a + 1;
+            const c = a + nx + 1;
+            const d = a + nx;
+            const x0 = gx[a];
+            const y0 = gy[a];
+            const x1 = gx[b];
+            const y1 = gy[b];
+            const x2 = gx[c];
+            const y2 = gy[c];
+            const x3 = gx[d];
+            const y3 = gy[d];
+            const cx = (x0 + x1 + x2 + x3) / 4;
+            const cy = (y0 + y1 + y2 + y3) / 4;
+            const local = new Float64Array(8);
+            local[0] = x0 - cx;
+            local[1] = y0 - cy;
+            local[2] = x1 - cx;
+            local[3] = y1 - cy;
+            local[4] = x2 - cx;
+            local[5] = y2 - cy;
+            local[6] = x3 - cx;
+            local[7] = y3 - cy;
+            let radius = 0;
+            for (let i = 0; i < 4; i += 1) {
+                const dx = local[i * 2];
+                const dy = local[i * 2 + 1];
+                const r = SQRT(dx * dx + dy * dy);
+                if (r > radius) {
+                    radius = r;
+                }
+            }
+            out.push({
+                cx,
+                cy,
+                local,
+                radius: MAX(2, radius),
+                shade: 0.62 + patternRandom() * 0.55,
+                spin: (patternRandom() - 0.5) * 12,
+            });
+        }
+    }
+    return out;
+}
+
+/**
+ * One convex quad, filled opaquely. Points are four x,y pairs, flat.
+ * @param {Uint32Array} words
+ * @param {number} width
+ * @param {number} height
+ * @param {Float64Array} points
+ * @param {number} color packed RGBA
+ */
+function fillPoly(words, width, height, points, color) {
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < 4; i += 1) {
+        const y = points[i * 2 + 1];
+        if (y < minY) {
+            minY = y;
+        }
+        if (y > maxY) {
+            maxY = y;
+        }
+    }
+    const y0 = MAX(0, FLOOR(minY));
+    const y1 = MIN(height - 1, CEIL(maxY));
+    for (let y = y0; y <= y1; y += 1) {
+        let lo = Infinity;
+        let hi = -Infinity;
+        let hits = 0;
+        for (let i = 0; i < 4; i += 1) {
+            const j = i === 3 ? 0 : i + 1;
+            const ax = points[i * 2];
+            const ay = points[i * 2 + 1];
+            const bx = points[j * 2];
+            const by = points[j * 2 + 1];
+            if ((ay <= y && by > y) || (by <= y && ay > y)) {
+                const t = (y - ay) / (by - ay);
+                const at = ax + t * (bx - ax);
+                if (at < lo) {
+                    lo = at;
+                }
+                if (at > hi) {
+                    hi = at;
+                }
+                hits += 1;
+            }
+        }
+        if (hits >= 2) {
+            const from = MAX(0, FLOOR(lo));
+            const to = MIN(width - 1, CEIL(hi));
+            if (to >= from) {
+                const at = y * width + from;
+                words.fill(color, at, at + (to - from + 1));
+            }
+        }
+    }
+}
+
 /**
  * One solid rectangle, clipped to the frame. Each row is a single `fill` of a 32-bit word: an
  * interpreter runs that several times faster than copying a cached row through `set`.
@@ -253,6 +400,22 @@ function makeStage(width, height, resolve) {
     const top = (height - (ROWS * tile + (ROWS - 1) * GAP)) / 2;
     const count = COLS * ROWS;
 
+    // Cached at launch, one shatter pattern per tile.
+    /** @type {ReturnType<typeof buildPattern>[]} */
+    const patterns = [];
+    for (let index = 0; index < count; index++) {
+        patterns.push(buildPattern(tile));
+    }
+    const shattered = new Array(count).fill(false);
+    /** @type {(number[] | null)[]} */
+    const tileColor = new Array(count).fill(null);
+    /** @type {{ x: number, y: number, homeX: number, homeY: number, fromX: number, fromY: number, fromAngle: number, vx: number, vy: number, angle: number, spin: number, r: number, local: Float64Array, color: number, rest: number, asleep: boolean }[]} */
+    const shards = [];
+    const drawQuad = new Float64Array(8);
+    // Reset shards flies every bit home over a fixed time ramp.
+    let reversing = false;
+    let reverseT = 0;
+
     // Per-tile state: where it is, and how hot it is (0..1).
     /** @type {number[]} */
     const centreX = [];
@@ -287,6 +450,72 @@ function makeStage(width, height, resolve) {
         return -1;
     }
 
+    /** @param {number} index @returns {boolean} */
+    function shatter(index) {
+        if (shattered[index]) {
+            return false;
+        }
+        shattered[index] = true;
+        const face = tileColor[index] || [140, 140, 140];
+        for (const piece of patterns[index]) {
+            const dx = piece.cx;
+            const dy = piece.cy;
+            const len = MAX(1, SQRT(dx * dx + dy * dy));
+            const speed = SHARD_IMPULSE * (0.6 + patternRandom() * 0.8);
+            shards.push({
+                x: centreX[index] + dx,
+                y: centreY[index] + dy,
+                homeX: centreX[index] + dx,
+                homeY: centreY[index] + dy,
+                fromX: 0,
+                fromY: 0,
+                fromAngle: 0,
+                vx: (dx / len) * speed + (patternRandom() - 0.5) * 40,
+                vy: (dy / len) * speed - 80 - patternRandom() * 80,
+                angle: 0,
+                spin: piece.spin,
+                r: piece.radius,
+                local: piece.local,
+                color: pixel(shade(face, piece.shade), 255),
+                rest: 0,
+                asleep: false,
+            });
+        }
+        dirty = true;
+        return true;
+    }
+
+    /** Starts the reverse time ramp; the tiles reappear when every bit is home. */
+    /** @returns {boolean} */
+    function resetShatter() {
+        if (reversing) {
+            return false;
+        }
+        let any = false;
+        for (let index = 0; index < count; index++) {
+            if (shattered[index]) {
+                any = true;
+            }
+        }
+        if (!any) {
+            return false;
+        }
+        for (const s of shards) {
+            s.fromX = s.x;
+            s.fromY = s.y;
+            s.fromAngle = s.angle;
+            s.vx = 0;
+            s.vy = 0;
+            s.spin = 0;
+            s.rest = 0;
+            s.asleep = false;
+        }
+        reversing = true;
+        reverseT = 0;
+        dirty = true;
+        return true;
+    }
+
     return {
         /** @param {number} size @param {number} drop @param {number} depth */
         configure(size, drop, depth) {
@@ -295,6 +524,8 @@ function makeStage(width, height, resolve) {
             bevel = MIN(1, MAX(0, depth));
             dirty = true;
         },
+
+        resetShatter,
 
         /** @param {number} dt @returns {boolean} */
         step(dt) {
@@ -315,6 +546,118 @@ function makeStage(width, height, resolve) {
                     stepped = true;
                 }
             }
+            if (reversing) {
+                reverseT = MIN(1, reverseT + dt / SHARD_RETURN_SECONDS);
+                const t = reverseT * reverseT * (3 - 2 * reverseT);
+                for (const s of shards) {
+                    s.x = s.fromX + (s.homeX - s.fromX) * t;
+                    s.y = s.fromY + (s.homeY - s.fromY) * t;
+                    s.angle = s.fromAngle * (1 - t);
+                }
+                stepped = true;
+                if (reverseT >= 1) {
+                    reversing = false;
+                    shards.length = 0;
+                    for (let index = 0; index < count; index++) {
+                        shattered[index] = false;
+                    }
+                    dirty = true;
+                }
+            } else {
+            const clamped = MIN(dt, 1 / 20);
+            let moving = 0;
+            for (const s of shards) {
+                if (!s.asleep) {
+                    moving += 1;
+                }
+            }
+            if (moving > 0) {
+                for (const s of shards) {
+                    if (s.asleep) {
+                        continue;
+                    }
+                    s.vy += SHARD_GRAVITY * clamped;
+                    s.vx *= SHARD_DAMPING;
+                    s.x += s.vx * clamped;
+                    s.y += s.vy * clamped;
+                    s.angle += s.spin * clamped;
+                    if (s.x < s.r) {
+                        s.x = s.r;
+                        s.vx = ABS(s.vx) * SHARD_RESTITUTION;
+                    } else if (s.x > width - s.r) {
+                        s.x = width - s.r;
+                        s.vx = -ABS(s.vx) * SHARD_RESTITUTION;
+                    }
+                    if (s.y < s.r) {
+                        s.y = s.r;
+                        s.vy = ABS(s.vy) * SHARD_RESTITUTION;
+                    } else if (s.y > height - s.r) {
+                        s.y = height - s.r;
+                        s.vy = -ABS(s.vy) * SHARD_RESTITUTION;
+                        s.vx *= 0.9;
+                        s.spin *= 0.9;
+                    }
+                    if (ABS(s.vx) < SHARD_SLEEP_SPEED && ABS(s.vy) < SHARD_SLEEP_SPEED) {
+                        s.rest += clamped;
+                        if (s.rest > SHARD_SLEEP_AFTER) {
+                            s.asleep = true;
+                            s.vx = 0;
+                            s.vy = 0;
+                            s.spin = 0;
+                        }
+                    } else {
+                        s.rest = 0;
+                    }
+                    stepped = true;
+                }
+                // Two passes of circle separation is enough for these little bits.
+                for (let pass = 0; pass < 2; pass += 1) {
+                    for (let i = 0; i < shards.length; i += 1) {
+                        const a = shards[i];
+                        if (a.asleep) {
+                            continue;
+                        }
+                        for (let j = 0; j < shards.length; j += 1) {
+                            if (i === j) {
+                                continue;
+                            }
+                            const b = shards[j];
+                            const dx = b.x - a.x;
+                            const dy = b.y - a.y;
+                            const min = a.r + b.r;
+                            const d2 = dx * dx + dy * dy;
+                            if (d2 >= min * min || d2 < 0.0001) {
+                                continue;
+                            }
+                            const d = SQRT(d2);
+                            const nx = dx / d;
+                            const ny = dy / d;
+                            const pen = (min - d) * 0.5;
+                            a.x -= nx * pen;
+                            a.y -= ny * pen;
+                            if (!b.asleep) {
+                                b.x += nx * pen;
+                                b.y += ny * pen;
+                            }
+                            const rvx = b.vx - a.vx;
+                            const rvy = b.vy - a.vy;
+                            const vn = rvx * nx + rvy * ny;
+                            if (vn < 0) {
+                                const impulse = -(1 + SHARD_RESTITUTION) * vn * 0.5;
+                                a.vx -= nx * impulse;
+                                a.vy -= ny * impulse;
+                                if (!b.asleep) {
+                                    b.vx += nx * impulse;
+                                    b.vy += ny * impulse;
+                                }
+                            }
+                            a.asleep = false;
+                            a.rest = 0;
+                        }
+                    }
+                }
+            }
+            }
             if (dirty) {
                 dirty = false;
                 return true;
@@ -326,6 +669,12 @@ function makeStage(width, height, resolve) {
         pointerDown(nx, ny) {
             lightX = nx * width;
             lightY = ny * height;
+            if (!reversing) {
+                const index = tileAt(nx, ny);
+                if (index >= 0) {
+                    shatter(index);
+                }
+            }
             dirty = true;
         },
 
@@ -408,6 +757,14 @@ function makeStage(width, height, resolve) {
                 const ember = blackbody(own);
                 const neighbour = blackbody(MIN(1, MAX(0.25, cast)));
 
+                let face = shade(base, 0.34 + (0.72 * hz + 0.2) * atten);
+                face = mix(face, neighbour, cast * 0.5);
+                face = mix(face, ember, own * 0.92);
+                tileColor[index] = face;
+                if (shattered[index]) {
+                    continue;
+                }
+
                 // The halo: a wide, soft radial glow under the tile, then a tighter warm core, so
                 // an ember bleeds into the field around it instead of sitting in a square.
                 if (own > 0.03) {
@@ -419,9 +776,6 @@ function makeStage(width, height, resolve) {
 
                 rect(words, width, height, x, y, tile, tile, socket);
 
-                let face = shade(base, 0.34 + (0.72 * hz + 0.2) * atten);
-                face = mix(face, neighbour, cast * 0.5);
-                face = mix(face, ember, own * 0.92);
                 const faceFill = pixel(face, 255);
                 rect(words, width, height, x + facePad, y + facePad, tile - 2 * facePad, tile - 2 * facePad, faceFill);
 
@@ -445,6 +799,18 @@ function makeStage(width, height, resolve) {
                 const sy = cy + hy * tile * 0.24;
                 glow(frame, width, height, sx, sy, specRadius * 2.3, lift, 0.16 + 0.26 * atten);
                 glow(frame, width, height, sx, sy, specRadius, mix([255, 255, 255], ember, own * 0.8), 0.22 + 0.55 * atten);
+            }
+            for (const s of shards) {
+                const cos = Math.cos(s.angle);
+                const sin = Math.sin(s.angle);
+                const local = s.local;
+                for (let i = 0; i < 4; i += 1) {
+                    const lx = local[i * 2];
+                    const ly = local[i * 2 + 1];
+                    drawQuad[i * 2] = s.x + lx * cos - ly * sin;
+                    drawQuad[i * 2 + 1] = s.y + lx * sin + ly * cos;
+                }
+                fillPoly(words, width, height, drawQuad, s.color);
             }
             return frame;
         },

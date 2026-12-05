@@ -30,7 +30,8 @@ bench is written twice: the field is the same maths, the demos are not the same 
   that print what they return. Running one proves the whole host pipeline.
 - **The field** — the OpenCode E as simulated blocks (gravity, walls, restitution, sleeping
   bodies, knock a block out, pop the little guy out of the middle bar), tiles whose bevel and
-  specular follow the pointer, and a rotating cube with six 0.5-alpha faces.
+  specular follow the pointer, a rotating cube with six 0.5-alpha faces, and a displacement
+  pond that refracts an image texture over a wave field.
 - **Rune surfaces** — toast, terminal, settings, closing the panel.
 
 The Rune half rasterises frames itself (RGBA `Uint8Array` → `Images.UpdateRgba` → `ui.surface`).
