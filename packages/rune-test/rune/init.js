@@ -79,14 +79,14 @@ const BODY = Object.freeze({ size: 11.5, color: "text-weak" });
 
 const VERSION = "1.0.0";
 // Bumped on every plugin edit: the panel's top line shows what actually loaded.
-const BUILD = "2026-12-05.13";
+const BUILD = "2026-12-05.15";
 
 /** @type {{ id: Mode, label: string, hint: string }[]} */
 const MODES = [
     { id: "blocks", label: "Blocks", hint: "Move the pointer to shove the loose blocks — no click needed; press one to knock it out of the E. Red while a block is simulated, blue once it sleeps. Pure JavaScript: gravity, walls, restitution and pairwise collisions, rasterised into a buffer." },
     { id: "bevel", label: "Bevel", hint: "Move the pointer: every tile's shading, rims and specular follow it. Hover a tile to heat it up — it ramps through a blackbody curve and lights the tiles around it." },
     { id: "cube", label: "Cube", hint: "Six coloured faces at 0.5 alpha, projected and sorted back to front, so the far side shows through the near one." },
-    { id: "displacement", label: "Displacement", hint: "Click and hold the texture: the stone charges while you hold and drops on release into a 96x60 wave field, rendered at 96x60 and scaled. Ripples refract the image, superpose, damp like jquery.ripples (0.995 at 60 Hz) and reflect at the edges — sirxemic/jquery.ripples defaults (dropRadius 20, perturbance 0.03)." },
+    { id: "displacement", label: "Displacement", hint: "Click and hold the texture: the stone charges while you hold and drops on release into a 96x60-pixel wave field scaled to the panel. Ripples refract the image, superpose, damp like jquery.ripples and reflect at the edges. The FPS button (host / 60 / display) sets the panel's rate; the demo adds no cap of its own." },
 ];
 
 // Cube internal resolutions. All three stages step together, so switching keeps the angle.
