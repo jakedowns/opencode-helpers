@@ -23,9 +23,10 @@ const TEX_H = 60;
 const DROP_RADIUS = 7.5; // jquery.ripples' 20 at 256, scaled to this 96 grid
 const DROP_STRENGTH = 0.14; // the mouse-down "big" drop
 const PERTURBANCE = 0.03;
-const DAMPING = 0.9867; // 0.995 per 60 Hz frame, for this 22.5 Hz update
-const WAVE = 2.0;
-const STEP = 1 / 22.5; // 96 cells over 320 px, 22.5 updates/s = the reference 75 px/s
+// The solver rate follows the panel FPS mode. These are the reference numbers used to
+// derive the per-rate wave and damping so the 75 px/s speed and wall-clock decay hold.
+const REFERENCE_RATE = 22.5;
+const REFERENCE_WAVE = 2.0;
 const MAX_HOLD = 2.0;
 const CHARGE_STRENGTH = 1.4;
 const CHARGE_RADIUS = 0.45;
@@ -34,6 +35,7 @@ const CHARGE_RADIUS = 0.45;
  * @typedef {Object} Stage
  * @property {(dt: number) => boolean} step
  * @property {() => Uint8Array} paint
+ * @property {(hz: number) => void} setRate
  * @property {(nx: number, ny: number) => void} pointerDown
  * @property {(nx: number, ny: number) => void} pointerMove
  * @property {() => void} pointerUp
@@ -113,6 +115,11 @@ function makeStage(width, height) {
     let write = new Float32Array(cells);
     let active = false;
     let accumulator = 0;
+    // Derived from the panel's FPS mode by setRate().
+    let rate = 60;
+    let step = 1 / rate;
+    let damping = Math.pow(0.995, 60 / rate);
+    let wave = REFERENCE_WAVE * (REFERENCE_RATE / rate) * (REFERENCE_RATE / rate);
     let holding = false;
     let hold = 0;
     let lastNx = 0.5;
@@ -173,8 +180,8 @@ function makeStage(width, height) {
                     current[(rowM + x) * 2] +
                     current[(rowP + x) * 2]
                 ) * 0.25;
-                let velocity = current[at + 1] + (average - h) * WAVE;
-                velocity *= DAMPING;
+                let velocity = current[at + 1] + (average - h) * wave;
+                velocity *= damping;
                 const heightNow = h + velocity;
                 next[at] = heightNow;
                 next[at + 1] = velocity;
@@ -197,7 +204,22 @@ function makeStage(width, height) {
         }
     }
 
+    /** @param {number} hz */
+    function setRate(hz) {
+        const next = MAX(1, Math.round(hz));
+        if (next === rate) {
+            return;
+        }
+        rate = next;
+        step = 1 / rate;
+        damping = Math.pow(0.995, 60 / rate);
+        wave = REFERENCE_WAVE * (REFERENCE_RATE / rate) * (REFERENCE_RATE / rate);
+        accumulator = 0;
+    }
+
     return {
+        setRate,
+
         /** @param {number} dt @returns {boolean} */
         step(dt) {
             if (holding) {
@@ -208,9 +230,9 @@ function makeStage(width, height) {
             }
             accumulator += MIN(dt, 0.1);
             let updates = 0;
-            while (accumulator >= STEP && updates < 2) {
+            while (accumulator >= step && updates < 2) {
                 update();
-                accumulator -= STEP;
+                accumulator -= step;
                 updates += 1;
             }
             // Paint the last clearing update too, so the texture settles flat.
