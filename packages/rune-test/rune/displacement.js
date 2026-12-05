@@ -124,12 +124,82 @@ function makeStage(width, height) {
     let hold = 0;
     let lastNx = 0.5;
     let lastNy = 0.5;
+    const source = new Uint8Array(TEX_W * TEX_H * 4);
+    let fishT = 0;
+    let fishX = TEX_W / 2;
+    let fishY = TEX_H / 2;
+    let fishFace = 1;
+    let fishTail = 0.5;
 
     /** @param {number} x @param {number} y @returns {number} */
     function heightAt(x, y) {
         const cx = x < 0 ? 0 : (x >= SIM_W ? SIM_W - 1 : x);
         const cy = y < 0 ? 0 : (y >= SIM_H ? SIM_H - 1 : y);
         return read[(cy * SIM_W + cx) * 2];
+    }
+
+    /**
+     * A small koi over the texture. Drawn before the shader, so the water displaces it.
+     * @param {Uint8Array} buf
+     * @param {number} cx
+     * @param {number} cy
+     * @param {number} face 1 right, -1 left
+     * @param {number} tailPhase 0..1
+     */
+    function drawKoi(buf, cx, cy, face, tailPhase) {
+        for (let sy = -5; sy <= 5; sy += 1) {
+            for (let sx = -9; sx <= 10; sx += 1) {
+                let red = 0;
+                let green = 0;
+                let blue = 0;
+                let alpha = 0;
+                const body = (sx * sx) / 36 + (sy * sy) / 10.24 <= 1;
+                if (body) {
+                    if (sx > -2 && sx < 4 && sy > -2 && sy < 1) {
+                        red = 248;
+                        green = 242;
+                        blue = 230;
+                    } else {
+                        red = 232;
+                        green = 118;
+                        blue = 52;
+                    }
+                    alpha = 255;
+                    if (sx === -3 && sy === -1) {
+                        red = 24;
+                        green = 18;
+                        blue = 16;
+                    }
+                } else if (sx >= 5 && sx <= 10) {
+                    const spread = (10 - sx) * (0.9 + tailPhase * 0.5);
+                    if (Math.abs(sy) <= spread) {
+                        red = 220;
+                        green = 95;
+                        blue = 42;
+                        alpha = 215;
+                    }
+                } else if (sx >= 0 && sx <= 3 && sy >= 2 && sy <= 4) {
+                    red = 242;
+                    green = 150;
+                    blue = 78;
+                    alpha = 220;
+                }
+                if (alpha === 0) {
+                    continue;
+                }
+                const wx = Math.round(cx + sx * face);
+                const wy = Math.round(cy + sy);
+                if (wx < 0 || wx >= TEX_W || wy < 0 || wy >= TEX_H) {
+                    continue;
+                }
+                const at = (wy * TEX_W + wx) * 4;
+                const a = alpha / 255;
+                buf[at] = buf[at] + (red - buf[at]) * a;
+                buf[at + 1] = buf[at + 1] + (green - buf[at + 1]) * a;
+                buf[at + 2] = buf[at + 2] + (blue - buf[at + 2]) * a;
+                buf[at + 3] = 255;
+            }
+        }
     }
 
     /** @param {number} nx @param {number} ny @param {number} strength @param {number} radius */
@@ -222,11 +292,17 @@ function makeStage(width, height) {
 
         /** @param {number} dt @returns {boolean} */
         step(dt) {
+            fishT += dt;
+            fishX = TEX_W / 2 + TEX_W * 0.31 * Math.sin(fishT * 0.55);
+            fishY = TEX_H / 2 + TEX_H * 0.2 * Math.sin(fishT * 0.9 + 1.2);
+            fishFace = Math.cos(fishT * 0.55) >= 0 ? 1 : -1;
+            fishTail = (Math.sin(fishT * 7) + 1) * 0.5;
             if (holding) {
                 hold = MIN(MAX_HOLD, hold + dt);
             }
             if (!active) {
-                return holding;
+                // The koi keeps swimming even when the water is calm.
+                return true;
             }
             accumulator += MIN(dt, 0.1);
             let updates = 0;
@@ -277,6 +353,9 @@ function makeStage(width, height) {
             const texMaxY = TEX_H - 1;
             const ringX = lastNx * width;
             const ringY = lastNy * height;
+            // Repaint the texture with the koi before sampling it through the water.
+            source.set(TEXTURE);
+            drawKoi(source, fishX, fishY, fishFace, fishTail);
             let at = 0;
             for (let y = 0; y < height; y += 1) {
                 const v = y * invH;
@@ -314,9 +393,9 @@ function makeStage(width, height) {
                     const ix = MIN(TEX_W - 1, MAX(0, FLOOR(su * texMaxX)));
                     const iy = MIN(TEX_H - 1, MAX(0, FLOOR(sv * texMaxY)));
                     const texel = (iy * TEX_W + ix) * 4;
-                    const red = TEXTURE[texel];
-                    const green = TEXTURE[texel + 1];
-                    const blue = TEXTURE[texel + 2];
+                    const red = source[texel];
+                    const green = source[texel + 1];
+                    const blue = source[texel + 2];
 
                     let light = ox * lightX + oy * lightY;
                     if (light < 0) {
