@@ -70,6 +70,36 @@ socket are skipped), which is worth 12–25% of that stage. Neither is backporte
 so the original algorithm can be read, and the comments in `physics.js` name the failures where
 they were fixed.
 
+## Physics: what we took from Box2D
+
+`physics.js` is a small AABB pile (19 bodies, no rotation), so most of Box2D applies no better
+than it does to any other engine — but four things did, and they are in:
+
+| Taken | Why |
+| --- | --- |
+| Restitution on the **contact normal**, proportional | The old test was `max(|vx|,|vy|) > CONTACT_SPEED` with a fixed kick, so a block sliding fast along the floor counted as bouncing on a vertical contact and took a vertical shove every frame. Now the closing speed on the normal decides, and the rebound is `RESTITUTION × vn`. |
+| **SLOP** (0.5 px) | A resting pair is left deliberately overlapped and is not corrected at all, which is what stops it shimmering across zero. Box2D's `B2_LINEAR_SLOP` in our units. |
+| Wake on contact | A sleeping body is no longer stone: a neighbour travelling faster than `CONTACT_SPEED` wakes it. The threshold is deliberately above gravity's per-frame 23 px/s, or a settled pile would wake itself forever. |
+| Seeded RNG | `knockAll` uses a module-level xorshift32 instead of `Math.random()`, reset with the world, so a run is reproducible from its seed. |
+| Correction-aware sleep | A body teleported by position correction is not asleep even when its velocity reads zero, so the sleep test now requires `moved < 1 px` this step as well. |
+
+Verified with a stress harness: sustained impulses (4000 frames), repeated `knockAll` bursts, `dt = 0`
+and 500 ms hitches, and a three-minute quiet run. No `NaN`, nothing outside the field, the body
+count is conserved, and a settled pile reaches **0 awake**.
+
+### Deliberately not taken (and why)
+
+- **Reciprocal position/velocity split.** Tried: it fixes the old 1.5× over-correction, but with two
+  solver passes it leaves a stack with residual downward velocity that never clears — 9 of 19 bodies
+  stayed awake indefinitely. The current split (awake body takes the penetration, the neighbour half)
+  settles. Revisit only with warm starting or substepping to make it converge.
+- **Warm starting** — needs stable contact identity; a third pass is cheaper at this size.
+- **Island sleeping** — union-find over a contact graph, for maybe 0.2 ms at 19 bodies.
+- **Continuous collision (TOI)** — no rotation, one static shape; a swept AABB is all that is needed.
+- **Broadphase** — the whole candidate set is 171 pairs.
+- **Fixed timestep with an accumulator** — the honest fix for frame-rate-dependent behaviour, and a
+  prerequisite for a seed meaning much; it changes the loop in `init.js`, so it is a separate change.
+
 Type-check with the repo's compiled TypeScript entry point (`node_modules/.bin/tsc` is a broken
 shim here):
 

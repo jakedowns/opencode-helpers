@@ -24,6 +24,7 @@ const LOG = Math.log;
  * @property {boolean} loose
  * @property {boolean} asleep
  * @property {number} rest
+ * @property {number} moved how far the pair passes pushed it this step, in px
  * @property {Kind} kind
  */
 
@@ -92,6 +93,22 @@ const SLEEP_AFTER = 0.35;
 // every wall and every stacked contact, so a "resting" pile kept 10 bodies awake at 0.5 px a
 // frame for as long as it was left running and never slept.
 const CONTACT_SPEED = 60;
+// Box2D's B2_LINEAR_SLOP, in our units: a resting contact is left this much overlapped and is
+// not corrected at all, which is what stops a settled pair shimmering across zero every frame.
+const SLOP = 0.5;
+
+/**
+ * xorshift32. `knockAll` needs numbers no one can ask `Math.random()` for: a seeded generator is
+ * the difference between "reproducible from a seed" and "reproducible in spirit". Box2D carries
+ * no RNG at all for the same reason.
+ */
+let seed = 1;
+function random() {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    return (seed >>> 0) / 4294967296;
+}
 
 /**
  * "#RRGGBB" or "#RRGGBBAA" as the four bytes a pixel takes.
@@ -131,7 +148,6 @@ function makeWorld(width, height, cell, resolve) {
     const blocks = [];
     /** @type {Block | null} */
     let guy = null;
-    let pressing = false;
 
     /**
      * @param {number} x
@@ -169,6 +185,7 @@ function makeWorld(width, height, cell, resolve) {
                         loose: false,
                         asleep: true,
                         rest: 0,
+                        moved: 0,
                         kind: "logo",
                     });
                 }
@@ -185,6 +202,7 @@ function makeWorld(width, height, cell, resolve) {
             loose: false,
             asleep: true,
             rest: 0,
+            moved: 0,
             kind: "guy",
         };
     }
@@ -192,6 +210,7 @@ function makeWorld(width, height, cell, resolve) {
     rebuild();
 
     function reset() {
+        seed = 1;
         rebuild();
     }
 
@@ -237,7 +256,6 @@ function makeWorld(width, height, cell, resolve) {
      * @param {number} ny
      */
     function pointerDown(nx, ny) {
-        pressing = true;
         const px = nx * width;
         const py = ny * height;
         const hit = blockAt(px, py);
@@ -272,9 +290,9 @@ function makeWorld(width, height, cell, resolve) {
      * @param {number} ny
      */
     function pointerMove(nx, ny) {
-        if (!pressing) {
-            return;
-        }
+        // Moving the pointer shoves loose blocks with no button held: requiring a click first made
+        // the field feel dead. Pressing is still what knocks a solid block out of the E, so hover
+        // deliberately does not set `loose` on anything.
         const px = nx * width;
         const py = ny * height;
         for (const b of blocks) {
@@ -293,7 +311,7 @@ function makeWorld(width, height, cell, resolve) {
     }
 
     function pointerUp() {
-        pressing = false;
+        // Nothing to release: a shove comes from pointer movement itself, not from a held button.
     }
 
     function knockAll() {
@@ -301,8 +319,8 @@ function makeWorld(width, height, cell, resolve) {
             if (!b.loose) {
                 b.loose = true;
                 b.asleep = false;
-                b.vx = (b.x + b.w / 2 - width / 2) * 2.4 + (Math.random() - 0.5) * 120;
-                b.vy = -260 - Math.random() * 220;
+                b.vx = (b.x + b.w / 2 - width / 2) * 2.4 + (random() - 0.5) * 120;
+                b.vy = -260 - random() * 220;
             } else {
                 b.asleep = false;
             }
@@ -317,6 +335,18 @@ function makeWorld(width, height, cell, resolve) {
      * @param {Block} a
      * @param {Block} b
      */
+    /**
+     * Separates one overlapping pair, once. Two things here are lifted straight from Box2D:
+     *
+     * - the correction is reciprocal (half each, all of it when the neighbour cannot move), so a
+     *   pair ends up `pen` apart rather than `1.5 * pen` — the old version pushed `a` by the whole
+     *   overlap and `b` by half, left them `0.5 * pen` clear on the far side, and gravity pulled
+     *   them straight back: that is the sinking-then-popping cycle;
+     * - restitution is taken on the **contact normal**, in proportion to the closing speed, so a
+     *   body sliding along the floor fast no longer takes a vertical kick every frame.
+     * @param {Block} a the awake body
+     * @param {Block} b its neighbour
+     */
     function resolvePair(a, b) {
         if (!overlaps(a, b)) {
             return;
@@ -326,24 +356,42 @@ function makeWorld(width, height, cell, resolve) {
         if (penX <= 0 || penY <= 0) {
             return;
         }
-        const bounce = ABS(a.vx) > CONTACT_SPEED || ABS(a.vy) > CONTACT_SPEED;
+        // Wake a sleeper only for a body that is genuinely travelling. The threshold is
+        // CONTACT_SPEED, not SLEEP_SPEED: gravity adds 23 px/s of vy to every body every frame, so
+        // a "moving" test at sleep speed fired on a resting pile and nothing could ever sleep.
+        if (b.asleep && (ABS(a.vx) > CONTACT_SPEED || ABS(a.vy) > CONTACT_SPEED)) {
+            b.asleep = false;
+            b.rest = 0;
+        }
+        // Static and sleeping bodies are Box2D's `invMass == 0`: they take no correction at all.
+        const fixed = !b.loose || b.asleep;
+
         if (penX < penY) {
             const dir = a.x + a.w / 2 < b.x + b.w / 2 ? -1 : 1;
-            a.x += dir * penX;
-            if (b.loose && !b.asleep) {
-                b.x -= dir * penX * 0.5;
+            const push = MAX(0, penX - SLOP);
+            a.x += dir * push;
+            a.moved += push;
+            if (!fixed) {
+                b.x -= dir * push * 0.5;
+                b.moved += push * 0.5;
             }
-            a.vx = a.vx * 0.6 + (bounce ? dir * 90 : 0);
+            const vn = (a.vx - (fixed ? 0 : b.vx)) * dir;
+            // Bounce on the normal, in proportion to how fast it is closing: a slow contact is
+            // absorbed, a fast one rebounds. The threshold is on the normal component, not on
+            // max(|vx|,|vy|), so a body sliding fast along the floor no longer kicks vertically.
+            a.vx = a.vx * 0.6 + (vn < -CONTACT_SPEED ? dir * -RESTITUTION * vn : 0);
         } else {
             const dir = a.y + a.h / 2 < b.y + b.h / 2 ? -1 : 1;
-            a.y += dir * penY;
-            if (b.loose && !b.asleep) {
-                b.y -= dir * penY * 0.5;
+            const push = MAX(0, penY - SLOP);
+            a.y += dir * push;
+            a.moved += push;
+            if (!fixed) {
+                b.y -= dir * push * 0.5;
+                b.moved += push * 0.5;
             }
-            // Inelastic: absorb the closing speed instead of bouncing. Gravity adds 23 px/s a
-            // frame to everything, so a stacked body kept a permanent vy of 10-30 and the sleep
-            // test (|vy| < SLEEP_SPEED) was never true, even once it had stopped moving.
-            a.vy = bounce ? a.vy * 0.55 + dir * 40 : 0;
+            const vn = (a.vy - (fixed ? 0 : b.vy)) * dir;
+            a.vy = vn < -CONTACT_SPEED ? a.vy * 0.55 + dir * -RESTITUTION * vn : 0;
+            // Tangential friction, kept from the old y-branch so a stack still settles.
             a.vx *= 0.96;
         }
     }
@@ -393,6 +441,7 @@ function makeWorld(width, height, cell, resolve) {
 
         for (const b of blocks) {
             if (b.loose && !b.asleep) {
+                b.moved = 0;
                 b.vy += GRAVITY * clamped;
                 b.vx *= DAMPING;
                 b.x += b.vx * clamped;
@@ -406,14 +455,23 @@ function makeWorld(width, height, cell, resolve) {
             }
         }
 
+        // Each pair once, not twice: the old nested loop visited (A,B) and (B,A), so every pair
+        // was resolved twice per pass and the second visit fought the first.
         for (let pass = 0; pass < 2; pass++) {
             for (let i = 0; i < blocks.length; i++) {
                 const a = blocks[i];
-                if (a.loose && !a.asleep) {
-                    for (let j = 0; j < blocks.length; j++) {
-                        if (i !== j) {
-                            resolvePair(a, blocks[j]);
-                        }
+                for (let j = i + 1; j < blocks.length; j++) {
+                    const b = blocks[j];
+                    const aAwake = a.loose && !a.asleep;
+                    const bAwake = b.loose && !b.asleep;
+                    if (!aAwake && !bAwake) {
+                        continue;
+                    }
+                    // The awake body takes the correction; the other is the immovable neighbour.
+                    if (aAwake) {
+                        resolvePair(a, b);
+                    } else {
+                        resolvePair(b, a);
                     }
                 }
             }
@@ -428,7 +486,9 @@ function makeWorld(width, height, cell, resolve) {
 
         for (const b of blocks) {
             if (b.loose && !b.asleep) {
-                if (ABS(b.vx) < SLEEP_SPEED && ABS(b.vy) < SLEEP_SPEED) {
+                // A body being teleported by position correction is not at rest, even when its
+                // velocity is zero -- Box2D folds 0.5 * delta/dt into the same test.
+                if (ABS(b.vx) < SLEEP_SPEED && ABS(b.vy) < SLEEP_SPEED && b.moved < 1) {
                     b.rest += clamped;
                     if (b.rest > SLEEP_AFTER) {
                         b.asleep = true;
@@ -447,10 +507,13 @@ function makeWorld(width, height, cell, resolve) {
     function paint() {
         words.fill(0);
         const ink = rgba(resolve("text-strong"));
-        const accent = rgba(resolve("accent"));
+        const livePixel = rgba(resolve("status-danger"));
+        const frozenPixel = rgba(resolve("status-info"));
         const hollow = rgba(resolve("bg-base"));
         for (const b of blocks) {
-            const pixel = b.kind === "guy" ? ink : b.loose ? accent : ink;
+            // The colour is the body's physics state: red while it is being simulated, blue once it
+            // sleeps. The E never loosens, so it keeps the theme ink and the wordmark stays legible.
+            const pixel = b.kind === "guy" ? ink : b.loose ? (b.asleep ? frozenPixel : livePixel) : ink;
             rect(words, width, height, b.x, b.y, b.w, b.h, pixel);
             if (b.kind === "guy" && b.w >= 12) {
                 const eye = MAX(2, FLOOR(b.w / 5));

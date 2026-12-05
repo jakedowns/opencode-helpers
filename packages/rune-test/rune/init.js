@@ -72,12 +72,19 @@ const BODY = Object.freeze({ size: 11.5, color: "text-weak" });
  * @property {() => ImageId | null} surface
  */
 
+const VERSION = "1.0.0";
+// Bumped on every plugin edit: the panel's top line shows what actually loaded.
+const BUILD = "2026-12-05.5";
+
 /** @type {{ id: Mode, label: string, hint: string }[]} */
 const MODES = [
-    { id: "blocks", label: "Blocks", hint: "Press a block to knock it out of the E; drag to shove the loose ones. Pure JavaScript: gravity, walls, restitution and pairwise collisions, rasterised into a buffer." },
+    { id: "blocks", label: "Blocks", hint: "Move the pointer to shove the loose blocks — no click needed; press one to knock it out of the E. Red while a block is simulated, blue once it sleeps. Pure JavaScript: gravity, walls, restitution and pairwise collisions, rasterised into a buffer." },
     { id: "bevel", label: "Bevel", hint: "Move the pointer: every tile's shading, rims and specular follow it. Hover a tile to heat it up — it ramps through a blackbody curve and lights the tiles around it." },
     { id: "cube", label: "Cube", hint: "Six coloured faces at 0.5 alpha, projected and sorted back to front, so the far side shows through the near one." },
 ];
+
+// Cube internal resolutions. All three stages step together, so switching keeps the angle.
+const CUBE_SCALES = [1, 0.5, 0.25];
 
 module.exports = plugin.defineWindow((ctx) => {
     const Layout = ctx.GetService("Layout");
@@ -103,8 +110,17 @@ module.exports = plugin.defineWindow((ctx) => {
     const blocks = physics.new(SURFACE_W, SURFACE_H, 24, resolve);
     /** @type {Bevel} */
     const bevel = lighting.new(SURFACE_W, SURFACE_H, resolve);
-    /** @type {Stage} */
-    const cubeStage = cube.new(SURFACE_W, SURFACE_H);
+    /** @type {Stage[]} */
+    const cubeStages = CUBE_SCALES.map((scale) => cube.new(
+        Math.round(SURFACE_W * scale),
+        Math.round(SURFACE_H * scale),
+    ));
+    /** @type {(ImageId | null)[]} */
+    const cubeSurfaces = CUBE_SCALES.map((scale) => Images.CreateSurface(
+        Math.round(SURFACE_W * scale),
+        Math.round(SURFACE_H * scale),
+    ));
+    let cubeScaleIndex = 0;
 
     /**
      * @param {Mode} id
@@ -115,7 +131,7 @@ module.exports = plugin.defineWindow((ctx) => {
             return bevel;
         }
         if (id === "cube") {
-            return cubeStage;
+            return cubeStages[cubeScaleIndex];
         }
         return blocks;
     }
@@ -140,6 +156,30 @@ module.exports = plugin.defineWindow((ctx) => {
     // render only builds the tree (interaction state + a 1 Hz tick), so a moving stage no longer
     // rebuilds the panel's UI tree sixty times a second.
     let paintNow = true;
+    // The latest pointer position, applied once per frame instead of once per event.
+    /** @type {[number, number] | null} */
+    let pendingMove = null;
+    /** @type {"host" | "60" | "display"} */
+    let fpsMode = "host";
+    let displayHz = 0;
+
+    /** The active cap in Hz, or 0 for the host's own rate. */
+    function capHz() {
+        if (fpsMode === "host") return 0;
+        if (fpsMode === "60") return 60;
+        return displayHz || 60;
+    }
+
+    function fpsLabel() {
+        if (fpsMode === "host") return "FPS: uncapped";
+        if (fpsMode === "60") return "FPS: 60";
+        return `FPS: display ${displayHz || "?"}`;
+    }
+
+    function cycleFps() {
+        fpsMode = fpsMode === "host" ? "60" : fpsMode === "60" ? "display" : "host";
+        changed.Fire();
+    }
 
     function applyBevel() {
         bevel.configure(lightSizeSlider.value(), falloffSlider.value(), bevelSlider.value());
@@ -185,25 +225,60 @@ module.exports = plugin.defineWindow((ctx) => {
     task.spawn(async () => {
         let frames = 0;
         let window = 0;
+        let lastStart = 0;
         while (running) {
-            const dt = await task.wait();
+            const started = System.Now();
+            const period = lastStart > 0 ? (started - lastStart) / 1000 : 0;
+            lastStart = started;
+            const hostDt = await task.wait();
+            const dt = period > 0 ? period : hostDt;
             frames += 1;
             window += dt;
             if (window >= 1) {
                 fps = frames / window;
+                // The host rate, measured while uncapped, is the display refresh to offer.
+                if (fpsMode === "host") displayHz = Math.round(fps);
                 frames = 0;
                 window = 0;
                 changed.Fire();
             }
             const stage = stageFor(mode);
-            if (!paused && stage.step(dt)) {
+            if (pendingMove != null) {
+                stage.pointerMove(pendingMove[0], pendingMove[1]);
+                pendingMove = null;
                 paintNow = true;
             }
-            if (paintNow && surface != null) {
+            if (!paused) {
+                if (mode === "cube") {
+                    // Keep every resolution at the same angle.
+                    for (const cubeStage of cubeStages) {
+                        cubeStage.step(dt);
+                    }
+                    paintNow = true;
+                } else if (stage.step(dt)) {
+                    paintNow = true;
+                }
+            }
+            const target = mode === "cube" ? cubeSurfaces[cubeScaleIndex] : surface;
+            if (paintNow && target != null) {
                 paintNow = false;
-                const started = System.Now();
-                Images.UpdateRgba(surface, stage.paint(), SURFACE_W, SURFACE_H);
-                paintMs = System.Now() - started;
+                const scale = mode === "cube" ? CUBE_SCALES[cubeScaleIndex] : 1;
+                const painted = System.Now();
+                Images.UpdateRgba(
+                    target,
+                    stage.paint(),
+                    Math.round(SURFACE_W * scale),
+                    Math.round(SURFACE_H * scale),
+                );
+                paintMs = System.Now() - painted;
+            } else if (paintNow) {
+                paintNow = false;
+            }
+            const cap = capHz();
+            if (cap > 0) {
+                const spent = (System.Now() - started) / 1000;
+                const left = 1 / cap - spent;
+                if (left > 0.001) await task.wait(left);
             }
         }
     });
@@ -229,11 +304,12 @@ module.exports = plugin.defineWindow((ctx) => {
         order: 27,
         width: 380,
         render: (view, props) => {
-            const version = `${changed.Version()}:${Theme.Current().id}:${props.sessionId}:${paused}:${mode}`;
+            const version = `${changed.Version()}:${Theme.Current().id}:${props.sessionId}:${paused}:${mode}:${cubeScaleIndex}`;
             return view.Memo("panel", version, () => {
                 /** @type {UiNode[]} */
                 const children = [];
 
+                children.push(ui.text(`rune-test ${VERSION} · build ${BUILD}`, WEAK));
                 children.push(ui.text("Rune test bench", { size: 15, weight: "semibold" }));
                 children.push(ui.text(`PsychoScript · ${ctx.id} · contract ${ctx.contract}`, WEAK));
 
@@ -254,35 +330,47 @@ module.exports = plugin.defineWindow((ctx) => {
                         })
                     );
                 }
+                switcher.push(
+                    ui.button({
+                        key: "fps-cap",
+                        text: fpsLabel(),
+                        size: "small",
+                        variant: "ghost",
+                        onPress: view.Handler(() => cycleFps()),
+                    })
+                );
                 children.push(ui.row({ gap: 6, wrap: true }, switcher));
 
-                if (surface != null) {
+                const fieldImage = mode === "cube" ? cubeSurfaces[cubeScaleIndex] : surface;
+                if (fieldImage != null) {
                     children.push(
                         ui.surface({
                             key: "field",
-                            image: surface,
+                            image: fieldImage,
                             fit: "fill",
                             w: SURFACE_W,
                             h: SURFACE_H,
                             radius: 8,
                             placeholder: "bg-weak",
                             onPointerDown: view.Handler((event) => {
+                                pendingMove = null;
                                 stageFor(mode).pointerDown(event.nx ?? 0, event.ny ?? 0);
                                 paintNow = true;
                                 changed.Fire();
                             }),
                             onPointerMove: view.Handler((event) => {
-                                stageFor(mode).pointerMove(event.nx ?? 0, event.ny ?? 0);
+                                pendingMove = [event.nx ?? 0, event.ny ?? 0];
                                 paintNow = true;
                             }),
                             onPointerUp: view.Handler(() => {
+                                pendingMove = null;
                                 stageFor(mode).pointerUp();
                             }),
                         })
                     );
                     // Two lines: the hint wraps on its own, and the meter gets the next line
                     // instead of being squeezed off the end of the same row.
-                    children.push(ui.text(hint(), BODY));
+                    children.push(ui.text(hint(), BODY, { wrap: true }));
                     let meter = `${Math.round(fps)} fps · paint ${paintMs.toFixed(1)} ms`;
                     // Developer diagnostics are local/beta only; elsewhere this is null.
                     const metrics = Diagnostics.Metrics(ctx.id);
@@ -338,6 +426,24 @@ module.exports = plugin.defineWindow((ctx) => {
                             }),
                         })
                     );
+                }
+                if (mode === "cube") {
+                    for (let i = 0; i < CUBE_SCALES.length; i += 1) {
+                        const scale = CUBE_SCALES[i];
+                        controls.push(
+                            ui.button({
+                                key: `cube-scale-${scale}`,
+                                text: `${scale}x`,
+                                size: "small",
+                                variant: cubeScaleIndex === i ? "primary" : "ghost",
+                                onPress: view.Handler(() => {
+                                    cubeScaleIndex = i;
+                                    paintNow = true;
+                                    changed.Fire();
+                                }),
+                            })
+                        );
+                    }
                 }
                 controls.push(
                     ui.button({

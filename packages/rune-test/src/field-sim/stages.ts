@@ -35,8 +35,8 @@ const ROWS = 3;
 const GAP = 12;
 const LIGHT_Z = 130;
 const REACH = 150;
-const HEAT_UP = 0.38; // per second: about 2.6 s from cold to full
-const HEAT_DOWN = 0.16;
+const HEAT_UP = 1.1; // per second: about 0.91 s from cold to full
+const HEAT_DOWN = 0.45; // per second: about 2.22 s from full to cold
 
 function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
