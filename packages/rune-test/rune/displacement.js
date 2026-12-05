@@ -1,5 +1,5 @@
 "use strict";
-// Displacement: an image texture under a 128x80 height/velocity wave field, rasterised as a
+// Displacement: an image texture under a 96x60 height/velocity wave field, rasterised as a
 // software fragment shader. The defaults mirror sirxemic/jquery.ripples:
 // resolution 256 (grid scaled to 128 for PS), dropRadius 20 (scaled to 10), perturbance 0.03,
 // update `g += (avg-r)*2; g *= 0.995`,
@@ -15,17 +15,20 @@ const PI = Math.PI;
 
 // 128x80 over a 160x100 output keeps the reference's 1.25 screen-px-per-cell speed at
 // 60 Hz, while the PS paint is a quarter of the original 320x200 pixels.
-const SIM_W = 128;
-const SIM_H = 80;
+const SIM_W = 96;
+const SIM_H = 60;
 const CELLS = SIM_W * SIM_H;
-const TEX_W = 128;
-const TEX_H = 80;
-const DROP_RADIUS = 10; // jquery.ripples' 20 at 256, scaled to this 128 grid
+const TEX_W = 96;
+const TEX_H = 60;
+const DROP_RADIUS = 7.5; // jquery.ripples' 20 at 256, scaled to this 96 grid
 const DROP_STRENGTH = 0.14; // the mouse-down "big" drop
 const PERTURBANCE = 0.03;
-const DAMPING = 0.990025; // 0.995 per 60 Hz frame, squared for this 30 Hz update
+const DAMPING = 0.9867; // 0.995 per 60 Hz frame, for this 22.5 Hz update
 const WAVE = 2.0;
-const STEP = 1 / 30; // one 128-grid cell per update keeps the 1.25px/cell display speed
+const STEP = 1 / 22.5; // 96 cells over 320 px, 22.5 updates/s = the reference 75 px/s
+const MAX_HOLD = 2.0;
+const CHARGE_STRENGTH = 1.4;
+const CHARGE_RADIUS = 0.45;
 
 /**
  * @typedef {Object} Stage
@@ -110,6 +113,10 @@ function makeStage(width, height) {
     let write = new Float32Array(cells);
     let active = false;
     let accumulator = 0;
+    let holding = false;
+    let hold = 0;
+    let lastNx = 0.5;
+    let lastNy = 0.5;
 
     /** @param {number} x @param {number} y @returns {number} */
     function heightAt(x, y) {
@@ -118,11 +125,10 @@ function makeStage(width, height) {
         return read[(cy * SIM_W + cx) * 2];
     }
 
-    /** @param {number} nx @param {number} ny */
-    function drop(nx, ny) {
+    /** @param {number} nx @param {number} ny @param {number} strength @param {number} radius */
+    function drop(nx, ny, strength, radius) {
         const cx = nx * SIM_W;
         const cy = ny * SIM_H;
-        const radius = DROP_RADIUS;
         const r2 = radius * radius;
         const x0 = MAX(0, FLOOR(cx - radius));
         const x1 = MIN(SIM_W - 1, FLOOR(cx + radius));
@@ -139,7 +145,7 @@ function makeStage(width, height) {
                 const t = 1 - SQRT(d2) / radius;
                 const d = 0.5 - Math.cos(t * PI) * 0.5;
                 // A tap pushes the surface down: start at a trough, let the wave rebound.
-                read[(y * SIM_W + x) * 2] -= d * DROP_STRENGTH;
+                read[(y * SIM_W + x) * 2] -= d * strength;
             }
         }
         active = true;
@@ -194,8 +200,11 @@ function makeStage(width, height) {
     return {
         /** @param {number} dt @returns {boolean} */
         step(dt) {
+            if (holding) {
+                hold = MIN(MAX_HOLD, hold + dt);
+            }
             if (!active) {
-                return false;
+                return holding;
             }
             accumulator += MIN(dt, 0.1);
             let updates = 0;
@@ -205,17 +214,34 @@ function makeStage(width, height) {
                 updates += 1;
             }
             // Paint the last clearing update too, so the texture settles flat.
-            return updates > 0 || active;
+            return holding || updates > 0 || active;
         },
 
         /** @param {number} nx @param {number} ny */
         pointerDown(nx, ny) {
-            drop(nx, ny);
+            holding = true;
+            hold = 0;
+            lastNx = nx;
+            lastNy = ny;
         },
 
-        pointerMove() {},
+        /** @param {number} nx @param {number} ny */
+        pointerMove(nx, ny) {
+            lastNx = nx;
+            lastNy = ny;
+        },
 
-        pointerUp() {},
+        pointerUp() {
+            if (!holding) {
+                return;
+            }
+            holding = false;
+            const charge = MIN(MAX_HOLD, hold);
+            const strength = DROP_STRENGTH * (1 + charge * CHARGE_STRENGTH);
+            const radius = DROP_RADIUS * (1 + charge * CHARGE_RADIUS);
+            hold = 0;
+            drop(lastNx, lastNy, strength, radius);
+        },
 
         paint() {
             const invW = 1 / width;
@@ -227,6 +253,8 @@ function makeStage(width, height) {
             const lightY = 1 / lightLength;
             const texMaxX = TEX_W - 1;
             const texMaxY = TEX_H - 1;
+            const ringX = lastNx * width;
+            const ringY = lastNy * height;
             let at = 0;
             for (let y = 0; y < height; y += 1) {
                 const v = y * invH;
@@ -241,15 +269,19 @@ function makeStage(width, height) {
                     const hX = read[base + 2];
                     const hY = read[base + SIM_W * 2];
 
-                    const crossX = -dy * (hX - h);
-                    const crossY = dy * dx;
-                    const crossZ = -dx * (hY - h);
-                    const length = SQRT(crossX * crossX + crossY * crossY + crossZ * crossZ);
-                    let ox = 0;
-                    let oy = 0;
-                    if (length > 0) {
-                        ox = -crossX / length;
-                        oy = -crossZ / length;
+                    // First-order form of -normalize(cross(dy, dx)).xz: the sqrt and divide
+                    // dominate the PS frame, and at this scale this is visually the same.
+                    let ox = (hX - h) * SIM_W;
+                    let oy = (hY - h) * SIM_H;
+                    if (ox > 1) {
+                        ox = 1;
+                    } else if (ox < -1) {
+                        ox = -1;
+                    }
+                    if (oy > 1) {
+                        oy = 1;
+                    } else if (oy < -1) {
+                        oy = -1;
                     }
 
                     let su = u + ox * PERTURBANCE;
@@ -269,9 +301,25 @@ function makeStage(width, height) {
                         light = 0;
                     }
                     const specular = light * light * light * light * 255;
-                    const r = MIN(255, MAX(0, red + specular)) | 0;
-                    const g = MIN(255, MAX(0, green + specular)) | 0;
-                    const b = MIN(255, MAX(0, blue + specular)) | 0;
+                    let r = red + specular;
+                    let g = green + specular;
+                    let b = blue + specular;
+                    if (holding) {
+                        const pdx = x - ringX;
+                        const pdy = y - ringY;
+                        const pd = SQRT(pdx * pdx + pdy * pdy);
+                        const ring = 4 + hold * 7;
+                        const edge = 1 - MIN(1, ABS(pd - ring) / 1.2);
+                        if (edge > 0) {
+                            const mix = edge * 0.85;
+                            r = r + (255 - r) * mix;
+                            g = g + (255 - g) * mix;
+                            b = b + (255 - b) * mix;
+                        }
+                    }
+                    r = MIN(255, MAX(0, r)) | 0;
+                    g = MIN(255, MAX(0, g)) | 0;
+                    b = MIN(255, MAX(0, b)) | 0;
                     words[at] = (r | (g << 8) | (b << 16) | 0xff000000) >>> 0;
                     at += 1;
                 }
