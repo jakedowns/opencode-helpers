@@ -1,0 +1,6 @@
+#:schema ../../docs/psychoscript/plugin.schema.json
+id = "jakedowns-example-sticky"
+name = "Example Sticky Header"
+version = "0.1.0"
+contract = "1.15"
+description = "A long section whose header stays pinned while its body scrolls"

@@ -21,3 +21,4 @@ again after any file change because it remembers each plugin's SHA-256.
 | Helper | Demonstrates |
 |---|---|
 | `example-tree/` | Nested expand/collapse built from `ui.box` `onPress`, `ctx.CreateSignal()`, `view.Memo`, and a recursive renderer. |
+| `example-sticky/` | iOS-style sticky section headers with push. Fixed-height rows, `onScroll`, and a translated overlay header. |
