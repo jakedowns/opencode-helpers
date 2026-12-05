@@ -11,3 +11,23 @@ tasklist-*.md
 .progress/
 # session-inspector's generated "View summary" reports
 .opencode/reports/
+
+# Python. packages/audio-tool and -blender-mcp carry their own full ignore lists; these cover
+# the rest of the monorepo so a stray `python3 -c` cannot leave a tracked .pyc behind.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+
+# OS and editor clutter
+._*
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*~
