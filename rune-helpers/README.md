@@ -22,3 +22,11 @@ again after any file change because it remembers each plugin's SHA-256.
 |---|---|
 | `example-tree/` | Nested expand/collapse built from `ui.box` `onPress`, `ctx.CreateSignal()`, `view.Memo`, and a recursive renderer. |
 | `example-sticky/` | iOS-style sticky section headers with push. Fixed-height rows, `onScroll`, and a translated overlay header. |
+
+## Performance notes
+
+`PsychoScriptTips/PsychoScriptSkill.md` is a skill for writing fast PsychoScript:
+the VM cost model and instruction budget, hoisting and culling rules, a grep
+checklist, and the displacement stage's before/after. It can be installed as a
+session skill by copying it to
+`~/.config/opencode/skills/psychoscript-performance/SKILL.md`.
