@@ -41,6 +41,7 @@ const FLAKE_COLORS = [[255, 200, 80], [150, 220, 100], [255, 130, 90], [240, 180
  * @property {() => Uint8Array} paint
  * @property {(hz: number) => void} setRate
  * @property {(mode: "ripples" | "food") => void} setInteraction
+ * @property {(speed: number) => void} setFishSpeed
  * @property {(w: number, h: number) => void} setSize
  * @property {() => void} reset
  * @property {(nx: number, ny: number) => void} pointerDown
@@ -138,6 +139,7 @@ function makeStage(width, height) {
     let fishX = TEX_W / 2;
     let fishY = TEX_H / 2;
     let fishAngle = 0;
+    let fishSpeed = FISH_SPEED;
     let interaction = "ripples";
     let foodDown = false;
     /** @type {{ x: number, y: number, color: number[], phase: number }[]} */
@@ -401,6 +403,11 @@ function makeStage(width, height) {
         foodDown = false;
     }
 
+    /** @param {number} speed */
+    function setFishSpeed(speed) {
+        fishSpeed = MIN(70, MAX(4, speed));
+    }
+
     /** @param {number} w @param {number} h */
     function setSize(w, h) {
         width = w;
@@ -427,6 +434,7 @@ function makeStage(width, height) {
     return {
         setRate,
         setInteraction,
+        setFishSpeed,
         setSize,
         reset,
 
@@ -467,7 +475,7 @@ function makeStage(width, height) {
                 turn = -maxTurn;
             }
             fishAngle += turn;
-            const fishStep = FISH_SPEED * dt;
+            const fishStep = fishSpeed * dt;
             fishX += Math.cos(fishAngle) * fishStep;
             fishY += Math.sin(fishAngle) * fishStep;
             if (fishX < 4) {

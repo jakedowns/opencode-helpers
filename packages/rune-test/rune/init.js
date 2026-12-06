@@ -80,14 +80,14 @@ const BODY = Object.freeze({ size: 11.5, color: "text-weak" });
 
 const VERSION = "1.0.0";
 // Bumped on every plugin edit: the panel's top line shows what actually loaded.
-const BUILD = "2026-12-05.22";
+const BUILD = "2026-12-05.23";
 
 /** @type {{ id: Mode, label: string, hint: string }[]} */
 const MODES = [
     { id: "blocks", label: "Blocks", hint: "Move the pointer to shove the loose blocks — no click needed; press one to knock it out of the E. Red while a block is simulated, blue once it sleeps. Pure JavaScript: gravity, walls, restitution and pairwise collisions, rasterised into a buffer." },
     { id: "bevel", label: "Bevel", hint: "Move the pointer: every tile's shading, rims and specular follow it. Hover a tile to heat it up — it ramps through a blackbody curve and lights the tiles around it." },
     { id: "cube", label: "Cube", hint: "Six coloured faces at 0.5 alpha, projected and sorted back to front, so the far side shows through the near one." },
-    { id: "displacement", label: "Displacement", hint: "Click and hold the texture: the stone charges while you hold and drops on release into a 96x60-pixel wave field scaled to the panel. Ripples refract the image, superpose, damp like jquery.ripples and reflect at the edges. A top-down koi swims over the texture, its segmented body and tail swinging as it turns. Switch Drops to flakes to scatter food; the koi seeks and eats it. Render at .25x, .5x, 1x or 2x. Reset sim clears the field and the koi if it goes haywire. Drag while holding for a trail of smaller impulses. The FPS button (host / 60 / display) sets the panel's rate, and the water solver follows it, with no fixed cap of its own." },
+    { id: "displacement", label: "Displacement", hint: "Click and hold the texture: the stone charges while you hold and drops on release into a 96x60-pixel wave field scaled to the panel. Ripples refract the image, superpose, damp like jquery.ripples and reflect at the edges. A top-down koi swims over the texture, its segmented body and tail swinging as it turns. Switch Drops to flakes to scatter food; the koi seeks and eats it. Render at .25x, .5x, 1x or 2x. Reset sim clears the field and the koi if it goes haywire. The Koi top speed slider sets its chase speed. Drag while holding for a trail of smaller impulses. The FPS button (host / 60 / display) sets the panel's rate, and the water solver follows it, with no fixed cap of its own." },
 ];
 
 // Cube internal resolutions. All three stages step together, so switching keeps the angle.
@@ -117,7 +117,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const blocks = physics.new(SURFACE_W, SURFACE_H, 24, resolve);
     /** @type {Bevel} */
     const bevel = lighting.new(SURFACE_W, SURFACE_H, resolve);
-    /** @type {Stage & { setRate: (hz: number) => void, setInteraction: (mode: "ripples" | "food") => void, setSize: (w: number, h: number) => void, reset: () => void }} */
+    /** @type {Stage & { setRate: (hz: number) => void, setInteraction: (mode: "ripples" | "food") => void, setFishSpeed: (speed: number) => void, setSize: (w: number, h: number) => void, reset: () => void }} */
     const displacementStage = displacement.new(DISPLACEMENT_W, DISPLACEMENT_H);
     /** @type {Stage[]} */
     const cubeStages = CUBE_SCALES.map((scale) => cube.new(
@@ -158,6 +158,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const falloffSlider = sliders.new(Images, resolve, SLIDER_W, SLIDER_H, 0.5);
     /** @type {Slider} */
     const bevelSlider = sliders.new(Images, resolve, SLIDER_W, SLIDER_H, 0.5);
+    /** @type {Slider} */
+    const fishSpeedSlider = sliders.new(Images, resolve, SLIDER_W, SLIDER_H, 0.35);
 
     /** @type {Mode} */
     let mode = "blocks";
@@ -219,6 +221,13 @@ module.exports = plugin.defineWindow((ctx) => {
         changed.Fire();
     }
     applyBevel();
+
+    function applyFishSpeed() {
+        displacementStage.setFishSpeed(8 + fishSpeedSlider.value() * 52);
+        paintNow = true;
+        changed.Fire();
+    }
+    displacementStage.setFishSpeed(8 + fishSpeedSlider.value() * 52);
 
     /** @returns {string} */
     function hint() {
@@ -595,6 +604,42 @@ module.exports = plugin.defineWindow((ctx) => {
                     sliderRow("Light size", lightSizeSlider);
                     sliderRow("Falloff", falloffSlider);
                     sliderRow("Bevel depth", bevelSlider);
+                } else if (mode === "displacement") {
+                    const sliderSurface = fishSpeedSlider.surface();
+                    if (sliderSurface != null) {
+                        Images.UpdateRgba(sliderSurface, fishSpeedSlider.paint(), SLIDER_W, SLIDER_H);
+                    }
+                    const speed = 8 + fishSpeedSlider.value() * 52;
+                    children.push(
+                        ui.row({ align: "center", gap: 8 }, [
+                            ui.text("Koi top speed", { size: 11, color: "text-weak" }),
+                            ui.spacer({}),
+                            ui.text(`${Math.round(speed)} px/s`, WEAK),
+                        ])
+                    );
+                    if (sliderSurface != null) {
+                        children.push(
+                            ui.surface({
+                                key: "fish-speed-slider",
+                                image: sliderSurface,
+                                fit: "fill",
+                                w: SLIDER_W,
+                                h: SLIDER_H,
+                                radius: 4,
+                                placeholder: "bg-weak",
+                                onPointerDown: view.Handler((event) => {
+                                    fishSpeedSlider.drag(event.nx ?? 0);
+                                    applyFishSpeed();
+                                }),
+                                onPointerMove: view.Handler((event) => {
+                                    if ((event.buttons ?? 0) > 0) {
+                                        fishSpeedSlider.drag(event.nx ?? 0);
+                                        applyFishSpeed();
+                                    }
+                                }),
+                            })
+                        );
+                    }
                 }
 
                 children.push(ui.divider({ my: 4 }));
