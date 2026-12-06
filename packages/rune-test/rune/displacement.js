@@ -125,6 +125,8 @@ function makeStage(width, height) {
     let lastNx = 0.5;
     let lastNy = 0.5;
     const source = new Uint8Array(TEX_W * TEX_H * 4);
+    // One 32-bit read per sampled texel instead of three byte reads.
+    const source32 = new Uint32Array(source.buffer);
     let fishT = 0;
     let fishX = TEX_W / 2;
     let fishY = TEX_H / 2;
@@ -325,6 +327,13 @@ function makeStage(width, height) {
 
         /** @param {number} nx @param {number} ny */
         pointerMove(nx, ny) {
+            if (holding) {
+                const mdx = (nx - lastNx) * SIM_W;
+                const mdy = (ny - lastNy) * SIM_H;
+                if (mdx * mdx + mdy * mdy > 4) {
+                    drop(nx, ny, DROP_STRENGTH * 0.1, DROP_RADIUS * 0.4);
+                }
+            }
             lastNx = nx;
             lastNy = ny;
         },
@@ -344,8 +353,6 @@ function makeStage(width, height) {
         paint() {
             const invW = 1 / width;
             const invH = 1 / height;
-            const dx = 1 / SIM_W;
-            const dy = 1 / SIM_H;
             const lightLength = SQRT(0.6 * 0.6 + 1);
             const lightX = -0.6 / lightLength;
             const lightY = 1 / lightLength;
@@ -360,11 +367,21 @@ function makeStage(width, height) {
             for (let y = 0; y < height; y += 1) {
                 const v = y * invH;
                 const sy = v * SIM_H;
-                const sy0 = MIN(SIM_H - 2, MAX(0, FLOOR(sy)));
+                let sy0 = sy | 0;
+                if (sy0 < 0) {
+                    sy0 = 0;
+                } else if (sy0 > SIM_H - 2) {
+                    sy0 = SIM_H - 2;
+                }
                 for (let x = 0; x < width; x += 1) {
                     const u = x * invW;
                     const sx = u * SIM_W;
-                    const sx0 = MIN(SIM_W - 2, MAX(0, FLOOR(sx)));
+                    let sx0 = sx | 0;
+                    if (sx0 < 0) {
+                        sx0 = 0;
+                    } else if (sx0 > SIM_W - 2) {
+                        sx0 = SIM_W - 2;
+                    }
                     const base = (sy0 * SIM_W + sx0) * 2;
                     const h = read[base];
                     const hX = read[base + 2];
@@ -387,15 +404,28 @@ function makeStage(width, height) {
 
                     let su = u + ox * PERTURBANCE;
                     let sv = v + oy * PERTURBANCE;
-                    su = MIN(1, MAX(0, su));
-                    sv = MIN(1, MAX(0, sv));
-
-                    const ix = MIN(TEX_W - 1, MAX(0, FLOOR(su * texMaxX)));
-                    const iy = MIN(TEX_H - 1, MAX(0, FLOOR(sv * texMaxY)));
-                    const texel = (iy * TEX_W + ix) * 4;
-                    const red = source[texel];
-                    const green = source[texel + 1];
-                    const blue = source[texel + 2];
+                    if (su < 0) {
+                        su = 0;
+                    } else if (su > 1) {
+                        su = 1;
+                    }
+                    if (sv < 0) {
+                        sv = 0;
+                    } else if (sv > 1) {
+                        sv = 1;
+                    }
+                    let ix = (su * texMaxX) | 0;
+                    if (ix > TEX_W - 1) {
+                        ix = TEX_W - 1;
+                    }
+                    let iy = (sv * texMaxY) | 0;
+                    if (iy > TEX_H - 1) {
+                        iy = TEX_H - 1;
+                    }
+                    const texel = source32[iy * TEX_W + ix];
+                    const red = texel & 255;
+                    const green = (texel >>> 8) & 255;
+                    const blue = (texel >>> 16) & 255;
 
                     let light = ox * lightX + oy * lightY;
                     if (light < 0) {
@@ -410,7 +440,12 @@ function makeStage(width, height) {
                         const pdy = y - ringY;
                         const pd = SQRT(pdx * pdx + pdy * pdy);
                         const ring = 4 + hold * 7;
-                        const edge = 1 - MIN(1, ABS(pd - ring) / 1.2);
+                        let edge = 1 - ABS(pd - ring) / 1.2;
+                        if (edge < 0) {
+                            edge = 0;
+                        } else if (edge > 1) {
+                            edge = 1;
+                        }
                         if (edge > 0) {
                             const mix = edge * 0.85;
                             r = r + (255 - r) * mix;
@@ -418,10 +453,25 @@ function makeStage(width, height) {
                             b = b + (255 - b) * mix;
                         }
                     }
-                    r = MIN(255, MAX(0, r)) | 0;
-                    g = MIN(255, MAX(0, g)) | 0;
-                    b = MIN(255, MAX(0, b)) | 0;
-                    words[at] = (r | (g << 8) | (b << 16) | 0xff000000) >>> 0;
+                    let ri = r | 0;
+                    let gi = g | 0;
+                    let bi = b | 0;
+                    if (ri < 0) {
+                        ri = 0;
+                    } else if (ri > 255) {
+                        ri = 255;
+                    }
+                    if (gi < 0) {
+                        gi = 0;
+                    } else if (gi > 255) {
+                        gi = 255;
+                    }
+                    if (bi < 0) {
+                        bi = 0;
+                    } else if (bi > 255) {
+                        bi = 255;
+                    }
+                    words[at] = (ri | (gi << 8) | (bi << 16) | 0xff000000) >>> 0;
                     at += 1;
                 }
             }
