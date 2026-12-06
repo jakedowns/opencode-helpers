@@ -41,6 +41,7 @@ const FLAKE_COLORS = [[255, 200, 80], [150, 220, 100], [255, 130, 90], [240, 180
  * @property {() => Uint8Array} paint
  * @property {(hz: number) => void} setRate
  * @property {(mode: "ripples" | "food") => void} setInteraction
+ * @property {(w: number, h: number) => void} setSize
  * @property {(nx: number, ny: number) => void} pointerDown
  * @property {(nx: number, ny: number) => void} pointerMove
  * @property {() => void} pointerUp
@@ -113,8 +114,8 @@ const TEXTURE = (() => {
  * @returns {Stage}
  */
 function makeStage(width, height) {
-    const frame = new Uint8Array(width * height * 4);
-    const words = new Uint32Array(frame.buffer);
+    let frame = new Uint8Array(width * height * 4);
+    let words = new Uint32Array(frame.buffer);
     const cells = CELLS * 2;
     let read = new Float32Array(cells);
     let write = new Float32Array(cells);
@@ -399,9 +400,18 @@ function makeStage(width, height) {
         foodDown = false;
     }
 
+    /** @param {number} w @param {number} h */
+    function setSize(w, h) {
+        width = w;
+        height = h;
+        frame = new Uint8Array(w * h * 4);
+        words = new Uint32Array(frame.buffer);
+    }
+
     return {
         setRate,
         setInteraction,
+        setSize,
 
         /** @param {number} dt @returns {boolean} */
         step(dt) {

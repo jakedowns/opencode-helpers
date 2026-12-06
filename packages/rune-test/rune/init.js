@@ -23,8 +23,9 @@ const demos = require("./demos");
 
 const SURFACE_W = 320;
 const SURFACE_H = 200;
-const DISPLACEMENT_W = 96;
-const DISPLACEMENT_H = 60;
+const DISPLACEMENT_SCALES = [0.25, 0.5, 1, 2];
+const DISPLACEMENT_W = 80;
+const DISPLACEMENT_H = 50;
 const SLIDER_W = 240;
 const SLIDER_H = 16;
 
@@ -79,14 +80,14 @@ const BODY = Object.freeze({ size: 11.5, color: "text-weak" });
 
 const VERSION = "1.0.0";
 // Bumped on every plugin edit: the panel's top line shows what actually loaded.
-const BUILD = "2026-12-05.20";
+const BUILD = "2026-12-05.21";
 
 /** @type {{ id: Mode, label: string, hint: string }[]} */
 const MODES = [
     { id: "blocks", label: "Blocks", hint: "Move the pointer to shove the loose blocks — no click needed; press one to knock it out of the E. Red while a block is simulated, blue once it sleeps. Pure JavaScript: gravity, walls, restitution and pairwise collisions, rasterised into a buffer." },
     { id: "bevel", label: "Bevel", hint: "Move the pointer: every tile's shading, rims and specular follow it. Hover a tile to heat it up — it ramps through a blackbody curve and lights the tiles around it." },
     { id: "cube", label: "Cube", hint: "Six coloured faces at 0.5 alpha, projected and sorted back to front, so the far side shows through the near one." },
-    { id: "displacement", label: "Displacement", hint: "Click and hold the texture: the stone charges while you hold and drops on release into a 96x60-pixel wave field scaled to the panel. Ripples refract the image, superpose, damp like jquery.ripples and reflect at the edges. A top-down koi swims over the texture, its segmented body and tail swinging as it turns. Switch Drops to flakes to scatter food; the koi seeks and eats it. Drag while holding for a trail of smaller impulses. The FPS button (host / 60 / display) sets the panel's rate, and the water solver follows it, with no fixed cap of its own." },
+    { id: "displacement", label: "Displacement", hint: "Click and hold the texture: the stone charges while you hold and drops on release into a 96x60-pixel wave field scaled to the panel. Ripples refract the image, superpose, damp like jquery.ripples and reflect at the edges. A top-down koi swims over the texture, its segmented body and tail swinging as it turns. Switch Drops to flakes to scatter food; the koi seeks and eats it. Render at .25x, .5x, 1x or 2x. Drag while holding for a trail of smaller impulses. The FPS button (host / 60 / display) sets the panel's rate, and the water solver follows it, with no fixed cap of its own." },
 ];
 
 // Cube internal resolutions. All three stages step together, so switching keeps the angle.
@@ -116,7 +117,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const blocks = physics.new(SURFACE_W, SURFACE_H, 24, resolve);
     /** @type {Bevel} */
     const bevel = lighting.new(SURFACE_W, SURFACE_H, resolve);
-    /** @type {Stage & { setRate: (hz: number) => void, setInteraction: (mode: "ripples" | "food") => void }} */
+    /** @type {Stage & { setRate: (hz: number) => void, setInteraction: (mode: "ripples" | "food") => void, setSize: (w: number, h: number) => void }} */
     const displacementStage = displacement.new(DISPLACEMENT_W, DISPLACEMENT_H);
     /** @type {Stage[]} */
     const cubeStages = CUBE_SCALES.map((scale) => cube.new(
@@ -132,6 +133,7 @@ module.exports = plugin.defineWindow((ctx) => {
     let cubeScaleIndex = 0;
     /** @type {"ripples" | "food"} */
     let displacementMode = "ripples";
+    let displacementScaleIndex = 0;
 
     /**
      * @param {Mode} id
@@ -160,7 +162,10 @@ module.exports = plugin.defineWindow((ctx) => {
     /** @type {Mode} */
     let mode = "blocks";
     const surface = Images.CreateSurface(SURFACE_W, SURFACE_H);
-    const displacementSurface = Images.CreateSurface(DISPLACEMENT_W, DISPLACEMENT_H);
+    const displacementSurfaces = DISPLACEMENT_SCALES.map((scale) => Images.CreateSurface(
+        Math.round(SURFACE_W * scale),
+        Math.round(SURFACE_H * scale),
+    ));
     let paused = false;
     let running = true;
     /** @type {string[]} */
@@ -289,11 +294,11 @@ module.exports = plugin.defineWindow((ctx) => {
                     paintNow = true;
                 }
             }
-            const target = mode === "cube" ? cubeSurfaces[cubeScaleIndex] : mode === "displacement" ? displacementSurface : surface;
+            const target = mode === "cube" ? cubeSurfaces[cubeScaleIndex] : mode === "displacement" ? displacementSurfaces[displacementScaleIndex] : surface;
             if (paintNow && target != null) {
                 paintNow = false;
-                const targetW = mode === "cube" ? Math.round(SURFACE_W * CUBE_SCALES[cubeScaleIndex]) : mode === "displacement" ? DISPLACEMENT_W : SURFACE_W;
-                const targetH = mode === "cube" ? Math.round(SURFACE_H * CUBE_SCALES[cubeScaleIndex]) : mode === "displacement" ? DISPLACEMENT_H : SURFACE_H;
+                const targetW = mode === "cube" ? Math.round(SURFACE_W * CUBE_SCALES[cubeScaleIndex]) : mode === "displacement" ? Math.round(SURFACE_W * DISPLACEMENT_SCALES[displacementScaleIndex]) : SURFACE_W;
+                const targetH = mode === "cube" ? Math.round(SURFACE_H * CUBE_SCALES[cubeScaleIndex]) : mode === "displacement" ? Math.round(SURFACE_H * DISPLACEMENT_SCALES[displacementScaleIndex]) : SURFACE_H;
                 const painted = System.Now();
                 Images.UpdateRgba(target, stage.paint(), targetW, targetH);
                 paintMs = System.Now() - painted;
@@ -367,7 +372,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 );
                 children.push(ui.row({ gap: 6, wrap: true }, switcher));
 
-                const fieldImage = mode === "cube" ? cubeSurfaces[cubeScaleIndex] : mode === "displacement" ? displacementSurface : surface;
+                const fieldImage = mode === "cube" ? cubeSurfaces[cubeScaleIndex] : mode === "displacement" ? displacementSurfaces[displacementScaleIndex] : surface;
                 if (fieldImage != null) {
                     children.push(
                         ui.surface({
@@ -468,6 +473,26 @@ module.exports = plugin.defineWindow((ctx) => {
                     );
                 }
                 if (mode === "displacement") {
+                    for (let i = 0; i < DISPLACEMENT_SCALES.length; i += 1) {
+                        const scale = DISPLACEMENT_SCALES[i];
+                        controls.push(
+                            ui.button({
+                                key: `displacement-scale-${scale}`,
+                                text: `${scale}x`,
+                                size: "small",
+                                variant: displacementScaleIndex === i ? "primary" : "ghost",
+                                onPress: view.Handler(() => {
+                                    displacementScaleIndex = i;
+                                    displacementStage.setSize(
+                                        Math.round(SURFACE_W * scale),
+                                        Math.round(SURFACE_H * scale),
+                                    );
+                                    paintNow = true;
+                                    changed.Fire();
+                                }),
+                            })
+                        );
+                    }
                     controls.push(
                         ui.button({
                             key: "displacement-drops",
