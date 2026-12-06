@@ -596,6 +596,33 @@ function riskFlags(action, resource) {
         if (wordPrefix(subject, "sudo")) {
             flags.push("root");
         }
+        if (anyWordPrefix(subject, ["pkill", "kill", "killall"])) {
+            flags.push("kills processes");
+        }
+        if (anyWordPrefix(subject, ["pkill", "killall"]) && /\s\*$/.test(subject)) {
+            flags.push("matches every process");
+        }
+        if (anyWordPrefix(subject, ["chmod", "chown"])) {
+            flags.push("changes permissions");
+        }
+        if (anyWordPrefix(subject, ["shutdown", "reboot"])) {
+            flags.push("restarts the machine");
+        }
+        if (anyWordPrefix(subject, ["launchctl", "systemctl"])) {
+            flags.push("controls services");
+        }
+        if (wordPrefix(subject, "dd")) {
+            flags.push("writes raw blocks");
+        }
+        if (wordPrefix(subject, "security")) {
+            flags.push("uses the Keychain");
+        }
+        if (wordPrefix(subject, "defaults")) {
+            flags.push("changes app settings");
+        }
+        if (wordPrefix(subject, "osascript")) {
+            flags.push("runs AppleScript");
+        }
     }
 
     return flags;
