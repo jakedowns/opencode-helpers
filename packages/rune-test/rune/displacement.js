@@ -130,8 +130,7 @@ function makeStage(width, height) {
     let fishT = 0;
     let fishX = TEX_W / 2;
     let fishY = TEX_H / 2;
-    let fishFace = 1;
-    let fishTail = 0.5;
+    let fishAngle = 0;
 
     /** @param {number} x @param {number} y @returns {number} */
     function heightAt(x, y) {
@@ -141,57 +140,83 @@ function makeStage(width, height) {
     }
 
     /**
-     * A small koi over the texture. Drawn before the shader, so the water displaces it.
+     * A top-down koi: a segmented spine, side fins, and a tail that swings with the phase.
+     * Drawn before the shader, so the water displaces it.
      * @param {Uint8Array} buf
      * @param {number} cx
      * @param {number} cy
-     * @param {number} face 1 right, -1 left
-     * @param {number} tailPhase 0..1
+     * @param {number} angle
+     * @param {number} phase
      */
-    function drawKoi(buf, cx, cy, face, tailPhase) {
-        for (let sy = -5; sy <= 5; sy += 1) {
-            for (let sx = -9; sx <= 10; sx += 1) {
+    function drawKoi(buf, cx, cy, angle, phase) {
+        const cos = Math.cos(angle);
+        const sin = Math.sin(angle);
+        const x0 = Math.max(0, Math.floor(cx - 15));
+        const x1 = Math.min(TEX_W - 1, Math.ceil(cx + 15));
+        const y0 = Math.max(0, Math.floor(cy - 15));
+        const y1 = Math.min(TEX_H - 1, Math.ceil(cy + 15));
+        for (let wy = y0; wy <= y1; wy += 1) {
+            for (let wx = x0; wx <= x1; wx += 1) {
+                const dx = wx - cx;
+                const dy = wy - cy;
+                const lx = dx * cos + dy * sin;
+                const ly = -dx * sin + dy * cos;
                 let red = 0;
                 let green = 0;
                 let blue = 0;
                 let alpha = 0;
-                const body = (sx * sx) / 36 + (sy * sy) / 10.24 <= 1;
-                if (body) {
-                    if (sx > -2 && sx < 4 && sy > -2 && sy < 1) {
-                        red = 248;
-                        green = 242;
-                        blue = 230;
-                    } else {
-                        red = 232;
-                        green = 118;
-                        blue = 52;
+                if (lx < -8 && lx >= -14) {
+                    const behind = -lx - 8;
+                    const tailCentre = Math.sin(-phase * 9) * 1.6;
+                    const across = ly - tailCentre;
+                    const spread = 0.8 + behind * 0.9;
+                    if (Math.abs(across) <= spread && Math.abs(across) > spread * 0.22) {
+                        red = 225;
+                        green = 100;
+                        blue = 45;
+                        alpha = 225;
                     }
-                    alpha = 255;
-                    if (sx === -3 && sy === -1) {
-                        red = 24;
-                        green = 18;
-                        blue = 16;
+                }
+                if (lx >= -8 && lx <= 8) {
+                    const t = (lx + 8) / 16;
+                    const width = 2.7 * Math.sin(Math.PI * (0.08 + t * 0.84));
+                    const centre = Math.sin(t * 4.5 - phase * 9) * (1 - t) * 1.8;
+                    const across = ly - centre;
+                    const abs = Math.abs(across);
+                    if (abs <= width) {
+                        const seg = t * 6;
+                        const segIndex = Math.floor(seg);
+                        let shade = 0.82 + 0.18 * Math.sin(segIndex * 1.7);
+                        if (seg - segIndex < 0.1) {
+                            shade *= 0.78;
+                        }
+                        if (abs > width - 0.7) {
+                            shade *= 0.8;
+                        }
+                        const patch = (t > 0.5 && t < 0.72) || (t > 0.2 && t < 0.34);
+                        if (patch && abs < width * 0.62) {
+                            red = 248 * shade;
+                            green = 242 * shade;
+                            blue = 230 * shade;
+                        } else {
+                            red = 235 * shade;
+                            green = 120 * shade;
+                            blue = 50 * shade;
+                        }
+                        alpha = 255;
+                        if (lx > 4.8 && lx < 5.8 && abs > width * 0.55 && abs < width * 0.8) {
+                            red = 24;
+                            green = 18;
+                            blue = 16;
+                        }
+                    } else if (t > 0.24 && t < 0.5 && abs <= width + 3.2 * (1 - Math.abs(t - 0.37) / 0.13)) {
+                        red = 240;
+                        green = 150;
+                        blue = 80;
+                        alpha = 190;
                     }
-                } else if (sx >= 5 && sx <= 10) {
-                    const spread = (10 - sx) * (0.9 + tailPhase * 0.5);
-                    if (Math.abs(sy) <= spread) {
-                        red = 220;
-                        green = 95;
-                        blue = 42;
-                        alpha = 215;
-                    }
-                } else if (sx >= 0 && sx <= 3 && sy >= 2 && sy <= 4) {
-                    red = 242;
-                    green = 150;
-                    blue = 78;
-                    alpha = 220;
                 }
                 if (alpha === 0) {
-                    continue;
-                }
-                const wx = Math.round(cx + sx * face);
-                const wy = Math.round(cy + sy);
-                if (wx < 0 || wx >= TEX_W || wy < 0 || wy >= TEX_H) {
                     continue;
                 }
                 const at = (wy * TEX_W + wx) * 4;
@@ -295,10 +320,14 @@ function makeStage(width, height) {
         /** @param {number} dt @returns {boolean} */
         step(dt) {
             fishT += dt;
-            fishX = TEX_W / 2 + TEX_W * 0.31 * Math.sin(fishT * 0.55);
-            fishY = TEX_H / 2 + TEX_H * 0.2 * Math.sin(fishT * 0.9 + 1.2);
-            fishFace = Math.cos(fishT * 0.55) >= 0 ? 1 : -1;
-            fishTail = (Math.sin(fishT * 7) + 1) * 0.5;
+            const swim = fishT * 0.55;
+            const vertical = fishT * 0.9 + 1.2;
+            fishX = TEX_W / 2 + TEX_W * 0.31 * Math.sin(swim);
+            fishY = TEX_H / 2 + TEX_H * 0.2 * Math.sin(vertical);
+            fishAngle = Math.atan2(
+                TEX_H * 0.2 * 0.9 * Math.cos(vertical),
+                TEX_W * 0.31 * 0.55 * Math.cos(swim),
+            );
             if (holding) {
                 hold = MIN(MAX_HOLD, hold + dt);
             }
@@ -362,7 +391,7 @@ function makeStage(width, height) {
             const ringY = lastNy * height;
             // Repaint the texture with the koi before sampling it through the water.
             source.set(TEXTURE);
-            drawKoi(source, fishX, fishY, fishFace, fishTail);
+            drawKoi(source, fishX, fishY, fishAngle, fishT);
             let at = 0;
             for (let y = 0; y < height; y += 1) {
                 const v = y * invH;
