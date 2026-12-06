@@ -30,12 +30,17 @@ const REFERENCE_WAVE = 2.0;
 const MAX_HOLD = 2.0;
 const CHARGE_STRENGTH = 1.4;
 const CHARGE_RADIUS = 0.45;
+const FISH_SPEED = 26; // texture px/s
+const FISH_TURN = 4.0; // rad/s
+const MAX_FLAKES = 14;
+const FLAKE_COLORS = [[255, 200, 80], [150, 220, 100], [255, 130, 90], [240, 180, 240]];
 
 /**
  * @typedef {Object} Stage
  * @property {(dt: number) => boolean} step
  * @property {() => Uint8Array} paint
  * @property {(hz: number) => void} setRate
+ * @property {(mode: "ripples" | "food") => void} setInteraction
  * @property {(nx: number, ny: number) => void} pointerDown
  * @property {(nx: number, ny: number) => void} pointerMove
  * @property {() => void} pointerUp
@@ -131,6 +136,10 @@ function makeStage(width, height) {
     let fishX = TEX_W / 2;
     let fishY = TEX_H / 2;
     let fishAngle = 0;
+    let interaction = "ripples";
+    let foodDown = false;
+    /** @type {{ x: number, y: number, color: number[], phase: number }[]} */
+    const flakes = [];
 
     /** @param {number} x @param {number} y @returns {number} */
     function heightAt(x, y) {
@@ -229,6 +238,40 @@ function makeStage(width, height) {
         }
     }
 
+    /** @param {Uint8Array} buf @param {number} time */
+    function drawFlakes(buf, time) {
+        for (const flake of flakes) {
+            const bob = Math.sin(time * 2 + flake.phase) * 0.6;
+            const x = Math.round(flake.x);
+            const y = Math.round(flake.y + bob);
+            for (let dy = -1; dy <= 0; dy += 1) {
+                for (let dx = -1; dx <= 0; dx += 1) {
+                    const wx = x + dx;
+                    const wy = y + dy;
+                    if (wx < 0 || wx >= TEX_W || wy < 0 || wy >= TEX_H) {
+                        continue;
+                    }
+                    const at = (wy * TEX_W + wx) * 4;
+                    const c = flake.color;
+                    const a = 0.85;
+                    buf[at] = buf[at] + (c[0] - buf[at]) * a;
+                    buf[at + 1] = buf[at + 1] + (c[1] - buf[at + 1]) * a;
+                    buf[at + 2] = buf[at + 2] + (c[2] - buf[at + 2]) * a;
+                    buf[at + 3] = 255;
+                }
+            }
+            const hx = x;
+            const hy = y - 1;
+            if (hx >= 0 && hx < TEX_W && hy >= 0 && hy < TEX_H) {
+                const at = (hy * TEX_W + hx) * 4;
+                buf[at] = buf[at] + (255 - buf[at]) * 0.7;
+                buf[at + 1] = buf[at + 1] + (255 - buf[at + 1]) * 0.7;
+                buf[at + 2] = buf[at + 2] + (255 - buf[at + 2]) * 0.7;
+                buf[at + 3] = 255;
+            }
+        }
+    }
+
     /** @param {number} nx @param {number} ny @param {number} strength @param {number} radius */
     function drop(nx, ny, strength, radius) {
         const cx = nx * SIM_W;
@@ -254,6 +297,38 @@ function makeStage(width, height) {
         }
         active = true;
         accumulator = 0;
+    }
+
+    /** @param {number} nx @param {number} ny @param {number} [count] */
+    function dropFood(nx, ny, count = 3) {
+        const cx = nx * TEX_W;
+        const cy = ny * TEX_H;
+        for (let i = 0; i < count; i += 1) {
+            const angle = Math.random() * Math.PI * 2;
+            const radius = Math.random() * 4;
+            let fx = cx + Math.cos(angle) * radius;
+            let fy = cy + Math.sin(angle) * radius;
+            if (fx < 2) {
+                fx = 2;
+            } else if (fx > TEX_W - 3) {
+                fx = TEX_W - 3;
+            }
+            if (fy < 2) {
+                fy = 2;
+            } else if (fy > TEX_H - 3) {
+                fy = TEX_H - 3;
+            }
+            flakes.push({
+                x: fx,
+                y: fy,
+                color: FLAKE_COLORS[Math.floor(Math.random() * FLAKE_COLORS.length)],
+                phase: Math.random() * Math.PI * 2,
+            });
+            if (flakes.length > MAX_FLAKES) {
+                flakes.shift();
+            }
+            drop(fx / TEX_W, fy / TEX_H, 0.018, 2.2);
+        }
     }
 
     function update() {
@@ -314,20 +389,81 @@ function makeStage(width, height) {
         accumulator = 0;
     }
 
+    /** @param {"ripples" | "food"} mode */
+    function setInteraction(mode) {
+        interaction = mode === "food" ? "food" : "ripples";
+        if (interaction === "food") {
+            holding = false;
+            hold = 0;
+        }
+        foodDown = false;
+    }
+
     return {
         setRate,
+        setInteraction,
 
         /** @param {number} dt @returns {boolean} */
         step(dt) {
             fishT += dt;
-            const swim = fishT * 0.55;
-            const vertical = fishT * 0.9 + 1.2;
-            fishX = TEX_W / 2 + TEX_W * 0.31 * Math.sin(swim);
-            fishY = TEX_H / 2 + TEX_H * 0.2 * Math.sin(vertical);
-            fishAngle = Math.atan2(
-                TEX_H * 0.2 * 0.9 * Math.cos(vertical),
-                TEX_W * 0.31 * 0.55 * Math.cos(swim),
-            );
+            const wanderX = TEX_W / 2 + TEX_W * 0.31 * Math.sin(fishT * 0.55);
+            const wanderY = TEX_H / 2 + TEX_H * 0.2 * Math.sin(fishT * 0.9 + 1.2);
+            let targetX = wanderX;
+            let targetY = wanderY;
+            let targetFlake = -1;
+            if (flakes.length > 0) {
+                let best = Infinity;
+                for (let i = 0; i < flakes.length; i += 1) {
+                    const fdx = flakes[i].x - fishX;
+                    const fdy = flakes[i].y - fishY;
+                    const f2 = fdx * fdx + fdy * fdy;
+                    if (f2 < best) {
+                        best = f2;
+                        targetX = flakes[i].x;
+                        targetY = flakes[i].y;
+                        targetFlake = i;
+                    }
+                }
+            }
+            const desired = Math.atan2(targetY - fishY, targetX - fishX);
+            let turn = desired - fishAngle;
+            while (turn > Math.PI) {
+                turn -= Math.PI * 2;
+            }
+            while (turn < -Math.PI) {
+                turn += Math.PI * 2;
+            }
+            const maxTurn = FISH_TURN * dt;
+            if (turn > maxTurn) {
+                turn = maxTurn;
+            } else if (turn < -maxTurn) {
+                turn = -maxTurn;
+            }
+            fishAngle += turn;
+            const fishStep = FISH_SPEED * dt;
+            fishX += Math.cos(fishAngle) * fishStep;
+            fishY += Math.sin(fishAngle) * fishStep;
+            if (fishX < 4) {
+                fishX = 4;
+            } else if (fishX > TEX_W - 4) {
+                fishX = TEX_W - 4;
+            }
+            if (fishY < 4) {
+                fishY = 4;
+            } else if (fishY > TEX_H - 4) {
+                fishY = TEX_H - 4;
+            }
+            if (targetFlake >= 0) {
+                const flake = flakes[targetFlake];
+                const mouthX = fishX + Math.cos(fishAngle) * 6;
+                const mouthY = fishY + Math.sin(fishAngle) * 6;
+                const mdx = flake.x - mouthX;
+                const mdy = flake.y - mouthY;
+                if (mdx * mdx + mdy * mdy < 9) {
+                    flakes.splice(targetFlake, 1);
+                    drop(flake.x / TEX_W, flake.y / TEX_H, 0.03, 2.5);
+                }
+            }
             if (holding) {
                 hold = MIN(MAX_HOLD, hold + dt);
             }
@@ -348,14 +484,31 @@ function makeStage(width, height) {
 
         /** @param {number} nx @param {number} ny */
         pointerDown(nx, ny) {
-            holding = true;
-            hold = 0;
             lastNx = nx;
             lastNy = ny;
+            if (interaction === "food") {
+                foodDown = true;
+                dropFood(nx, ny, 3);
+                return;
+            }
+            holding = true;
+            hold = 0;
         },
 
         /** @param {number} nx @param {number} ny */
         pointerMove(nx, ny) {
+            if (interaction === "food") {
+                if (foodDown) {
+                    const fdx = (nx - lastNx) * TEX_W;
+                    const fdy = (ny - lastNy) * TEX_H;
+                    if (fdx * fdx + fdy * fdy > 36) {
+                        dropFood(nx, ny, 1);
+                    }
+                }
+                lastNx = nx;
+                lastNy = ny;
+                return;
+            }
             if (holding) {
                 const mdx = (nx - lastNx) * SIM_W;
                 const mdy = (ny - lastNy) * SIM_H;
@@ -368,6 +521,10 @@ function makeStage(width, height) {
         },
 
         pointerUp() {
+            if (interaction === "food") {
+                foodDown = false;
+                return;
+            }
             if (!holding) {
                 return;
             }
@@ -391,6 +548,7 @@ function makeStage(width, height) {
             const ringY = lastNy * height;
             // Repaint the texture with the koi before sampling it through the water.
             source.set(TEXTURE);
+            drawFlakes(source, fishT);
             drawKoi(source, fishX, fishY, fishAngle, fishT);
             let at = 0;
             for (let y = 0; y < height; y += 1) {

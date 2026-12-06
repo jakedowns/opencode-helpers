@@ -79,14 +79,14 @@ const BODY = Object.freeze({ size: 11.5, color: "text-weak" });
 
 const VERSION = "1.0.0";
 // Bumped on every plugin edit: the panel's top line shows what actually loaded.
-const BUILD = "2026-12-05.19";
+const BUILD = "2026-12-05.20";
 
 /** @type {{ id: Mode, label: string, hint: string }[]} */
 const MODES = [
     { id: "blocks", label: "Blocks", hint: "Move the pointer to shove the loose blocks — no click needed; press one to knock it out of the E. Red while a block is simulated, blue once it sleeps. Pure JavaScript: gravity, walls, restitution and pairwise collisions, rasterised into a buffer." },
     { id: "bevel", label: "Bevel", hint: "Move the pointer: every tile's shading, rims and specular follow it. Hover a tile to heat it up — it ramps through a blackbody curve and lights the tiles around it." },
     { id: "cube", label: "Cube", hint: "Six coloured faces at 0.5 alpha, projected and sorted back to front, so the far side shows through the near one." },
-    { id: "displacement", label: "Displacement", hint: "Click and hold the texture: the stone charges while you hold and drops on release into a 96x60-pixel wave field scaled to the panel. Ripples refract the image, superpose, damp like jquery.ripples and reflect at the edges. A top-down koi swims over the texture, its segmented body and tail swinging as it turns. Drag while holding for a trail of smaller impulses. The FPS button (host / 60 / display) sets the panel's rate, and the water solver follows it, with no fixed cap of its own." },
+    { id: "displacement", label: "Displacement", hint: "Click and hold the texture: the stone charges while you hold and drops on release into a 96x60-pixel wave field scaled to the panel. Ripples refract the image, superpose, damp like jquery.ripples and reflect at the edges. A top-down koi swims over the texture, its segmented body and tail swinging as it turns. Switch Drops to flakes to scatter food; the koi seeks and eats it. Drag while holding for a trail of smaller impulses. The FPS button (host / 60 / display) sets the panel's rate, and the water solver follows it, with no fixed cap of its own." },
 ];
 
 // Cube internal resolutions. All three stages step together, so switching keeps the angle.
@@ -116,7 +116,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const blocks = physics.new(SURFACE_W, SURFACE_H, 24, resolve);
     /** @type {Bevel} */
     const bevel = lighting.new(SURFACE_W, SURFACE_H, resolve);
-    /** @type {Stage & { setRate: (hz: number) => void }} */
+    /** @type {Stage & { setRate: (hz: number) => void, setInteraction: (mode: "ripples" | "food") => void }} */
     const displacementStage = displacement.new(DISPLACEMENT_W, DISPLACEMENT_H);
     /** @type {Stage[]} */
     const cubeStages = CUBE_SCALES.map((scale) => cube.new(
@@ -130,6 +130,8 @@ module.exports = plugin.defineWindow((ctx) => {
         Math.round(SURFACE_H * scale),
     ));
     let cubeScaleIndex = 0;
+    /** @type {"ripples" | "food"} */
+    let displacementMode = "ripples";
 
     /**
      * @param {Mode} id
@@ -461,6 +463,21 @@ module.exports = plugin.defineWindow((ctx) => {
                                     paintNow = true;
                                     changed.Fire();
                                 }
+                            }),
+                        })
+                    );
+                }
+                if (mode === "displacement") {
+                    controls.push(
+                        ui.button({
+                            key: "displacement-drops",
+                            text: displacementMode === "food" ? "Drops: flakes" : "Drops: ripples",
+                            size: "small",
+                            variant: displacementMode === "food" ? "primary" : "ghost",
+                            onPress: view.Handler(() => {
+                                displacementMode = displacementMode === "food" ? "ripples" : "food";
+                                displacementStage.setInteraction(displacementMode);
+                                changed.Fire();
                             }),
                         })
                     );
