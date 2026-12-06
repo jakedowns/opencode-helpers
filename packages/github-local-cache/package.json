@@ -1,0 +1,36 @@
+{
+  "name": "@jakedowns/github-local-cache",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ghc: a cache-first gh wrapper that revalidates GitHub REST reads with ETags, so unchanged lookups cost zero rate-limit points",
+  "bin": {
+    "ghc": "bin/ghc"
+  },
+  "files": [
+    "bin",
+    "README.md",
+    "test"
+  ],
+  "scripts": {
+    "test": "bash test/ghc.test.sh"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT",
+  "author": "Jake Downs <mail@jakedowns.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jakedowns/opencode-helpers.git",
+    "directory": "packages/github-local-cache"
+  },
+  "keywords": [
+    "github",
+    "cli",
+    "cache",
+    "etag",
+    "rate-limit",
+    "gh",
+    "agents"
+  ]
+}

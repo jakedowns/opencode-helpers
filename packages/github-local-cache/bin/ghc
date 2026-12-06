@@ -1,0 +1,688 @@
+#!/usr/bin/env bash
+# ghc — cache-first wrapper around the GitHub CLI.
+#
+# Read-only calls (gh api GET, issue/pr view, search, ...) are served from a
+# local cache. Stale REST entries are revalidated with If-None-Match; GitHub
+# does not charge a 304 against the primary rate limit, so a refresh that finds
+# nothing new is free. Mutations and GraphQL POSTs pass straight through.
+#
+# Usage:
+#   ghc api repos/OWNER/REPO/issues/1 --jq .title
+#   ghc issue view 12 -R OWNER/REPO --json title,state,state_reason,body,url
+#   ghc search issues --repo OWNER/REPO --include-prs --limit 20 -- "query"
+#   ghc sweep OWNER/REPO [--since ISO8601]
+#   ghc cache path|stats|clear
+#   ghc --no-cache ...        bypass the cache entirely
+#   ghc --refresh ...         revalidate even if the fresh window has not passed
+#
+# Env:
+#   GHC_CACHE_DIR    default ${XDG_CACHE_HOME:-$HOME/.cache}/ghc
+#   GHC_FRESH_TTL    seconds an open item is served without revalidating (300)
+#   GHC_CLOSED_TTL   seconds a closed/merged item is served (86400)
+#   GHC_SEARCH_TTL   seconds a search result is served (600)
+#   GHC_LOW_CORE     below this core remaining, serve stale instead of probing (50)
+#   GHC_LOW_SEARCH   below this search remaining, serve stale instead of probing (3)
+#   GHC_TIMEOUT      hard seconds per gh invocation, 0 disables (30)
+#   GHC_GH           gh binary to use (gh)
+
+set -euo pipefail
+
+VERSION="0.1.0"
+
+CACHE_DIR="${GHC_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ghc}"
+FRESH_TTL="${GHC_FRESH_TTL:-300}"
+CLOSED_TTL="${GHC_CLOSED_TTL:-86400}"
+SEARCH_TTL="${GHC_SEARCH_TTL:-600}"
+LOW_CORE="${GHC_LOW_CORE:-50}"
+LOW_SEARCH="${GHC_LOW_SEARCH:-3}"
+GHC_TIMEOUT="${GHC_TIMEOUT:-30}"
+GH_BIN="${GHC_GH:-gh}"
+
+REFRESH=0
+NO_CACHE=0
+HAVE_JQ=0
+command -v jq >/dev/null 2>&1 && HAVE_JQ=1
+
+TIMEOUT_BIN=""
+if command -v timeout >/dev/null 2>&1; then
+  TIMEOUT_BIN=timeout
+elif command -v gtimeout >/dev/null 2>&1; then
+  TIMEOUT_BIN=gtimeout
+fi
+
+usage() {
+  cat <<'USAGE'
+ghc — cache-first gh wrapper
+
+  ghc api <endpoint> [gh api flags...]
+  ghc issue view <n> [-R owner/repo] [--json fields]
+  ghc pr view <n> [-R owner/repo] [--json fields]
+  ghc search issues|prs|repos|code|commits [flags...]
+  ghc sweep <owner/repo> [--since ISO8601]
+  ghc cache path|stats|clear
+  ghc stats                same as 'ghc cache stats'
+
+  --no-cache   call gh directly
+  --refresh    revalidate even inside the fresh window
+
+Cached reads: gh api GET, issue/pr view+list, pr diff, repo view,
+release view/list, search. Everything else goes straight to gh.
+USAGE
+}
+
+now() { date +%s; }
+
+warn() { printf 'ghc: %s\n' "$*" >&2; }
+
+hash_key() {
+  if command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | awk '{print $1}'
+  else
+    printf '%s' "$1" | cksum | awk '{print $1}'
+  fi
+}
+
+run_gh() {
+  if [ -n "$TIMEOUT_BIN" ] && [ "$GHC_TIMEOUT" -gt 0 ] 2>/dev/null; then
+    "$TIMEOUT_BIN" "$GHC_TIMEOUT" "$GH_BIN" "$@"
+  else
+    "$GH_BIN" "$@"
+  fi
+}
+
+exec_gh() {
+  local c=0
+  run_gh "$@" || c=$?
+  exit "$c"
+}
+
+repo_slug() {
+  if [ -n "${GH_REPO:-}" ]; then
+    printf '%s' "$GH_REPO"
+    return 0
+  fi
+  local url
+  url=$(git remote get-url origin 2>/dev/null || true)
+  [ -n "$url" ] || return 0
+  printf '%s' "$url" |
+    sed -e 's#^git@[^:]*:##' \
+        -e 's#^ssh://git@[^/]*/##' \
+        -e 's#^https://[^/]*/##' \
+        -e 's#^http://[^/]*/##' \
+        -e 's#\.git$##'
+}
+
+iso_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+iso_back() {
+  local secs=$1
+  if date -u -v-"${secs}"S +%Y-%m-%dT%H:%M:%SZ >/dev/null 2>&1; then
+    date -u -v-"${secs}"S +%Y-%m-%dT%H:%M:%SZ
+  else
+    date -u -d "@$(( $(date +%s) - secs ))" +%Y-%m-%dT%H:%M:%SZ
+  fi
+}
+
+meta_get() {
+  local dir=$1 key=$2
+  [ -f "$dir/meta" ] || return 0
+  sed -n "s/^${key}=//p" "$dir/meta" 2>/dev/null | head -n 1
+}
+
+save_meta() {
+  local dir=$1
+  shift
+  local tmp="$dir/meta.$$"
+  : > "$tmp"
+  while [ $# -gt 1 ]; do
+    printf '%s=%s\n' "$1" "$2" >> "$tmp"
+    shift 2
+  done
+  mv "$tmp" "$dir/meta"
+  chmod 600 "$dir/meta" 2>/dev/null || true
+}
+
+meta_set() {
+  local dir=$1 key=$2 val=$3 tmp="$dir/meta.$$"
+  awk -v k="$key" -v v="$val" '
+    BEGIN { done = 0 }
+    index($0, k "=") == 1 { print k "=" v; done = 1; next }
+    { print }
+    END { if (!done) print k "=" v }
+  ' "$dir/meta" > "$tmp"
+  mv "$tmp" "$dir/meta"
+}
+
+http_status() {
+  awk 'NR == 1 { print $2; exit }' "$1" 2>/dev/null
+}
+
+header_value() {
+  awk -v want="$2:" 'tolower($1) == want {
+    sub(/^[^:]+:[ \t]*/, ""); sub(/\r$/, ""); print; exit
+  }' "$1" 2>/dev/null
+}
+
+split_body() {
+  awk 'seen { print } /^\r?$/ { seen = 1 }' "$1"
+}
+
+state_of_file() {
+  local f=$1
+  if [ "$HAVE_JQ" = 1 ]; then
+    jq -r '.state // empty' "$f" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]'
+  else
+    sed -n 's/.*"state"[[:space:]]*:[[:space:]]*"\([A-Za-z]*\)".*/\1/p' "$f" 2>/dev/null |
+      head -n 1 | tr '[:upper:]' '[:lower:]'
+  fi
+}
+
+cleanup_fetch() {
+  rm -f "${FETCH_OUT:-}" "${FETCH_ERR:-}"
+}
+
+pass_error() {
+  [ -s "${FETCH_ERR:-}" ] && cat "$FETCH_ERR" >&2
+  return "${FETCH_CODE:-1}"
+}
+
+emit_body() {
+  local f=$1
+  if [ -n "${A_JQ:-}" ]; then
+    jq -r "$A_JQ" "$f"
+  else
+    cat "$f"
+  fi
+}
+
+quota_low() {
+  local bucket=$1 out r
+  [ "$HAVE_JQ" = 1 ] || return 1
+  out=$(run_gh api rate_limit 2>/dev/null) || return 1
+  r=$(printf '%s' "$out" | jq -r ".resources.${bucket}.remaining // empty" 2>/dev/null) || return 1
+  [ -n "$r" ] || return 1
+  case "$bucket" in
+    core)   [ "$r" -lt "$LOW_CORE" ] ;;
+    search) [ "$r" -lt "$LOW_SEARCH" ] ;;
+    *)      return 1 ;;
+  esac
+}
+
+# ---------------------------------------------------------------------- stats
+#
+# One avoided request == one point, recorded per bucket (core / search). A 304
+# also counts as saved, separately, so it is obvious how much of the saving came
+# from free revalidation rather than a TTL hit.
+
+stat_get() {
+  local f="$CACHE_DIR/stats" v
+  if [ ! -f "$f" ]; then printf '0'; return 0; fi
+  v=$(sed -n "s/^$1=//p" "$f" 2>/dev/null | head -n 1)
+  printf '%s' "${v:-0}"
+}
+
+stat_add() {
+  local f="$CACHE_DIR/stats" k=$1 n=${2:-1} tmp
+  mkdir -p "$CACHE_DIR"
+  tmp="$f.$$"
+  if [ -f "$f" ]; then
+    awk -v k="$k" -v n="$n" '
+      BEGIN { done = 0 }
+      index($0, k "=") == 1 { split($0, a, "="); print k "=" a[2] + n; done = 1; next }
+      { print }
+      END { if (!done) print k "=" n }
+    ' "$f" > "$tmp" || { rm -f "$tmp"; return 1; }
+  else
+    printf '%s=%s\n' "$k" "$n" > "$tmp" || return 1
+  fi
+  mv "$tmp" "$f" 2>/dev/null || { rm -f "$tmp"; return 1; }
+}
+
+count_saved()  { stat_add hits 1 || true; stat_add "saved_${1:-core}" 1 || true; }
+count_304()    { stat_add revalidated 1 || true; stat_add "saved_${1:-core}" 1 || true; }
+count_fetch()  { stat_add fetches 1 || true; stat_add "spent_${1:-core}" 1 || true; }
+
+api_bucket() {
+  case "$RESOLVED" in
+    search/*) printf 'search' ;;
+    *)        printf 'core' ;;
+  esac
+}
+
+# ---------------------------------------------------------------- api caching
+
+parse_api() {
+  ORIG=("$@")
+  ENDPOINT=""
+  METHOD="GET"
+  A_JQ=""
+  PASSTHRU=0
+  KEEP=()
+  local i=0 n=$# a
+
+  while [ "$i" -lt "$n" ]; do
+    a=${ORIG[$i]}
+    case "$a" in
+      --jq|-q)          A_JQ=${ORIG[$((i + 1))]:-}; i=$((i + 2)) ;;
+      --jq=*|-q=*)      A_JQ=${a#*=}; i=$((i + 1)) ;;
+      -i|--include|--include=*|--silent|--silent=*) i=$((i + 1)) ;;
+      --paginate|--slurp) PASSTHRU=1; i=$((i + 1)) ;;
+      -t|--template|--template=*|-t=*) PASSTHRU=1; i=$((i + 1)) ;;
+      -X|--method)      METHOD=${ORIG[$((i + 1))]:-GET}; KEEP+=("$a" "${ORIG[$((i + 1))]:-}"); i=$((i + 2)) ;;
+      -X=*|--method=*)  METHOD=${a#*=}; KEEP+=("$a"); i=$((i + 1)) ;;
+      -f|-F|--field|--raw-field|--input)
+                        PASSTHRU=1; KEEP+=("$a" "${ORIG[$((i + 1))]:-}"); i=$((i + 2)) ;;
+      -f=*|-F=*|--field=*|--raw-field=*|--input=*) PASSTHRU=1; KEEP+=("$a"); i=$((i + 1)) ;;
+      --cache)          PASSTHRU=1; i=$((i + 2)) ;;
+      --cache=*)        PASSTHRU=1; i=$((i + 1)) ;;
+      -H|--header|--hostname|-p|--preview)
+                        KEEP+=("$a" "${ORIG[$((i + 1))]:-}"); i=$((i + 2)) ;;
+      -*)               KEEP+=("$a"); i=$((i + 1)) ;;
+      *)
+        if [ -z "$ENDPOINT" ]; then ENDPOINT=$a; else KEEP+=("$a"); fi
+        i=$((i + 1))
+        ;;
+    esac
+  done
+
+  [ -n "$ENDPOINT" ] || PASSTHRU=1
+  if [ -n "$A_JQ" ] && [ "$HAVE_JQ" != 1 ]; then PASSTHRU=1; fi
+  case "$METHOD" in
+    GET|get|"") ;;
+    *) PASSTHRU=1 ;;
+  esac
+  [ "$PASSTHRU" = 1 ] && return 0
+
+  RESOLVED=$ENDPOINT
+  case "$ENDPOINT" in
+    *"{owner}"*|*"{repo}"*)
+      local s
+      s=$(repo_slug)
+      if [ -z "$s" ]; then PASSTHRU=1; return 0; fi
+      RESOLVED=$(printf '%s' "$ENDPOINT" |
+        sed "s#{owner}#${s%%/*}#g; s#{repo}#${s##*/}#g")
+      ;;
+  esac
+
+  META_REPO=$(printf '%s' "$RESOLVED" | sed -n 's#^repos/\([^/]*/[^/]*\)/.*#\1#p')
+  # BSD sed has no \(a\|b\) alternation, so try the two paths separately.
+  META_NUM=$(printf '%s' "$RESOLVED" |
+    sed -n 's#^repos/[^/]*/[^/]*/issues/\([0-9][0-9]*\).*#\1#p')
+  if [ -z "$META_NUM" ]; then
+    META_NUM=$(printf '%s' "$RESOLVED" |
+      sed -n 's#^repos/[^/]*/[^/]*/pulls/\([0-9][0-9]*\).*#\1#p')
+  fi
+}
+
+do_fetch() {
+  FETCH_OUT=$(mktemp "${TMPDIR:-/tmp}/ghc.out.XXXXXX")
+  FETCH_ERR=$(mktemp "${TMPDIR:-/tmp}/ghc.err.XXXXXX")
+  local -a a=(api "$ENDPOINT" --include)
+  if [ "${#KEEP[@]}" -gt 0 ]; then a+=("${KEEP[@]}"); fi
+  local x
+  for x in "$@"; do a+=("$x"); done
+  local c=0
+  run_gh "${a[@]}" >"$FETCH_OUT" 2>"$FETCH_ERR" || c=$?
+  FETCH_CODE=$c
+  FETCH_STATUS=$(http_status "$FETCH_OUT")
+}
+
+save_api() {
+  local dir=$1
+  mkdir -p "$dir"
+  split_body "$FETCH_OUT" > "$dir/body.$$"
+  mv "$dir/body.$$" "$dir/body"
+  chmod 600 "$dir/body" 2>/dev/null || true
+  save_meta "$dir" \
+    kind api \
+    url "$RESOLVED" \
+    repo "$META_REPO" \
+    number "$META_NUM" \
+    etag "$(header_value "$FETCH_OUT" etag)" \
+    lastmod "$(header_value "$FETCH_OUT" last-modified)" \
+    status "$FETCH_STATUS" \
+    fetched "$(now)" \
+    state "$(state_of_file "$dir/body")"
+}
+
+fetch_plain() {
+  local dir=$1 bucket=${2:-core}
+  do_fetch
+  case "$FETCH_STATUS" in
+    200)
+      save_api "$dir"
+      count_fetch "$bucket"
+      emit_body "$dir/body"
+      cleanup_fetch
+      return 0
+      ;;
+    *)
+      cleanup_fetch
+      pass_error
+      return $?
+      ;;
+  esac
+}
+
+revalidate() {
+  local dir=$1 bucket=${2:-core} etag lm
+  etag=$(meta_get "$dir" etag)
+  lm=$(meta_get "$dir" lastmod)
+
+  if [ -n "$etag" ]; then
+    do_fetch -H "If-None-Match: $etag"
+  elif [ -n "$lm" ]; then
+    do_fetch -H "If-Modified-Since: $lm"
+  else
+    fetch_plain "$dir"
+    return $?
+  fi
+
+  case "$FETCH_STATUS" in
+    304)
+      meta_set "$dir" fetched "$(now)"
+      count_304 "$bucket"
+      emit_body "$dir/body"
+      cleanup_fetch
+      return 0
+      ;;
+    200)
+      save_api "$dir"
+      count_fetch "$bucket"
+      emit_body "$dir/body"
+      cleanup_fetch
+      return 0
+      ;;
+    "")
+      cleanup_fetch
+      if [ -s "$dir/body" ]; then
+        warn "network error; serving stale cache"
+        count_saved "$bucket"
+        emit_body "$dir/body"
+        return 0
+      fi
+      return 1
+      ;;
+    *)
+      cleanup_fetch
+      pass_error
+      return $?
+      ;;
+  esac
+}
+
+cmd_api() {
+  parse_api "$@"
+  if [ "$PASSTHRU" = 1 ]; then exec_gh api "${ORIG[@]}"; fi
+
+  KEY_SRC="api|${GH_HOST:-github.com}|$METHOD|$RESOLVED|${KEEP[*]:-}"
+  local dir fetched state age ttl bucket
+  bucket=$(api_bucket)
+  dir="$CACHE_DIR/entries/$(hash_key "$KEY_SRC")"
+
+  if [ -f "$dir/body" ]; then
+    fetched=$(meta_get "$dir" fetched); [ -n "$fetched" ] || fetched=0
+    state=$(meta_get "$dir" state)
+    age=$(( $(now) - fetched ))
+    ttl=$FRESH_TTL
+    if [ "$state" = "closed" ]; then ttl=$CLOSED_TTL; fi
+
+    if [ "$REFRESH" != 1 ] && [ "$age" -lt "$ttl" ]; then
+      count_saved "$bucket"
+      emit_body "$dir/body"
+      return 0
+    fi
+    if [ "$REFRESH" != 1 ] && [ "$LOW_CORE" -gt 0 ] && quota_low "$bucket"; then
+      warn "rate limit low; serving stale cache"
+      count_saved "$bucket"
+      emit_body "$dir/body"
+      return 0
+    fi
+    revalidate "$dir" "$bucket"
+    return $?
+  fi
+
+  fetch_plain "$dir" "$bucket"
+}
+
+# ------------------------------------------------------- command-level caching
+
+cmd_gh() {
+  case "${1:-} ${2:-}" in
+    "issue view"|"pr view"|"issue list"|"pr list"|"pr diff"|"repo view"|"release view"|"release list"|"search issues"|"search prs"|"search repos"|"search code"|"search commits") ;;
+    *) exec_gh "$@" ;;
+  esac
+
+  local kind=cmd
+  case "${1:-}" in search) kind=search ;; esac
+  local bucket=core
+  [ "$kind" = "search" ] && bucket=search
+
+  local key dir fetched state age ttl
+  key=$(hash_key "cmd|$*")
+  dir="$CACHE_DIR/entries/$key"
+
+  if [ -f "$dir/out" ]; then
+    fetched=$(meta_get "$dir" fetched); [ -n "$fetched" ] || fetched=0
+    state=$(meta_get "$dir" state)
+    age=$(( $(now) - fetched ))
+    if [ "$kind" = "search" ]; then
+      ttl=$SEARCH_TTL
+    else
+      ttl=$FRESH_TTL
+      if [ "$state" = "closed" ]; then ttl=$CLOSED_TTL; fi
+    fi
+
+    if [ "$REFRESH" != 1 ] && [ "$age" -lt "$ttl" ]; then
+      count_saved "$bucket"
+      replay "$dir"
+      return $?
+    fi
+    if [ "$REFRESH" != 1 ] && [ "$LOW_CORE" -gt 0 ] && quota_low "$bucket"; then
+      warn "rate limit low; serving stale cache"
+      count_saved "$bucket"
+      replay "$dir"
+      return $?
+    fi
+  fi
+
+  mkdir -p "$dir"
+  local c=0
+  run_gh "$@" >"$dir/out.$$" 2>"$dir/err.$$" || c=$?
+  count_fetch "$bucket"
+  mv "$dir/out.$$" "$dir/out"
+  mv "$dir/err.$$" "$dir/err"
+  chmod 600 "$dir/out" "$dir/err" 2>/dev/null || true
+
+  state=""
+  if grep -qiE '"state"[[:space:]]*:[[:space:]]*"(CLOSED|MERGED)"' "$dir/out" 2>/dev/null; then
+    state="closed"
+  fi
+
+  local repo="" num=""
+  repo=$(arg_repo "$@")
+  num=$(arg_number "$@")
+
+  save_meta "$dir" \
+    kind "$kind" \
+    repo "$repo" \
+    number "$num" \
+    status 0 \
+    fetched "$(now)" \
+    state "$state" \
+    code "$c"
+
+  replay "$dir"
+}
+
+arg_repo() {
+  local prev="" a
+  for a in "$@"; do
+    case "$prev" in -R|--repo) printf '%s' "$a"; return 0 ;; esac
+    prev=$a
+  done
+  repo_slug
+}
+
+arg_number() {
+  local a
+  for a in "$@"; do
+    case "$a" in [0-9]*) printf '%s' "$a"; return 0 ;; esac
+  done
+}
+
+replay() {
+  local dir=$1 c
+  cat "$dir/out" 2>/dev/null || true
+  if [ -s "$dir/err" ]; then cat "$dir/err" >&2; fi
+  c=$(meta_get "$dir" code); [ -n "$c" ] || c=0
+  return "$c"
+}
+
+# ---------------------------------------------------------------------- sweep
+
+watermark_file() { printf '%s/watermarks/%s' "$CACHE_DIR" "$(hash_key "$1")"; }
+
+watermark_get() {
+  local f
+  f=$(watermark_file "$1")
+  if [ -f "$f" ]; then head -n 1 "$f"; fi
+}
+
+watermark_set() {
+  local f
+  f=$(watermark_file "$1")
+  mkdir -p "$(dirname "$f")"
+  printf '%s\n' "$2" > "$f"
+}
+
+cmd_sweep() {
+  local repo=${1:-}
+  if [ -z "$repo" ]; then usage; exit 1; fi
+  shift
+
+  local since=""
+  if [ "${1:-}" = "--since" ]; then since=${2:-}; shift 2 2>/dev/null || shift; fi
+  if [ -z "$since" ]; then since=$(watermark_get "$repo"); fi
+  if [ -z "$since" ]; then since=$(iso_back 604800); fi
+
+  local rows err c=0
+  rows=$(mktemp "${TMPDIR:-/tmp}/ghc.sweep.XXXXXX")
+  err=$(mktemp "${TMPDIR:-/tmp}/ghc.sweep.err.XXXXXX")
+
+  # One bounded page (100 items, 1 point). Paginating a busy repo can run for
+  # dozens of pages and blow both the timeout and the budget, so instead the
+  # watermark moves to the oldest row and the next sweep continues from there.
+  run_gh api \
+    "repos/$repo/issues?state=all&sort=updated&direction=desc&since=$since&per_page=100" \
+    --jq '.[] | "\(.number)\t\(.updated_at)"' >"$rows" 2>"$err" || c=$?
+
+  if [ "$c" -ne 0 ]; then
+    warn "sweep failed for $repo: $(head -n 1 "$err" 2>/dev/null)"
+    rm -f "$rows" "$err"
+    return 1
+  fi
+
+  local nums="${rows}.nums"
+  cut -f1 "$rows" > "$nums"
+  local n
+  n=$(grep -c . "$nums" 2>/dev/null || true)
+  [ -n "$n" ] || n=0
+
+  local removed=0 m dir r num
+  for m in "$CACHE_DIR"/entries/*/meta; do
+    [ -f "$m" ] || continue
+    dir=${m%/meta}
+    r=$(meta_get "$dir" repo)
+    [ "$r" = "$repo" ] || continue
+    num=$(meta_get "$dir" number)
+    [ -n "$num" ] || continue
+    if grep -qx -- "$num" "$nums"; then
+      rm -rf "$dir"
+      removed=$((removed + 1))
+    fi
+  done
+
+  local changed="$n changed"
+  if [ "$n" -ge 100 ]; then
+    changed="100+ changed (page full)"
+    watermark_set "$repo" "$(tail -n 1 "$rows" | cut -f2)"
+  else
+    watermark_set "$repo" "$(iso_back 120)"
+  fi
+  warn "$removed cache entries invalidated for $repo ($changed since $since)"
+  rm -f "$rows" "$err" "$nums"
+}
+
+# ---------------------------------------------------------------------- cache
+
+cmd_cache() {
+  case "${1:-}" in
+    path) printf '%s\n' "$CACHE_DIR" ;;
+    stats)
+      local n size hits fetches reval sc ss pc ps saved spent
+      n=$(find "$CACHE_DIR/entries" -name meta 2>/dev/null | wc -l | tr -d ' ')
+      size=$(du -sh "$CACHE_DIR" 2>/dev/null | awk '{print $1}')
+      hits=$(stat_get hits)
+      fetches=$(stat_get fetches)
+      reval=$(stat_get revalidated)
+      sc=$(stat_get saved_core);   ss=$(stat_get saved_search)
+      pc=$(stat_get spent_core);   ps=$(stat_get spent_search)
+      saved=$((sc + ss)); spent=$((pc + ps))
+      printf 'path:     %s\n' "$CACHE_DIR"
+      printf 'entries:  %s (%s)\n' "$n" "${size:-0}"
+      printf 'requests: %s from cache, %s revalidated free, %s fetched\n' "$hits" "$reval" "$fetches"
+      printf 'points:   %s saved (core %s, search %s) - %s spent (core %s, search %s)\n' \
+        "$saved" "$sc" "$ss" "$spent" "$pc" "$ps"
+      if [ "$HAVE_JQ" = 1 ]; then
+        local q core search
+        q=$(run_gh api rate_limit 2>/dev/null || true)
+        if [ -n "$q" ]; then
+          core=$(printf '%s' "$q" | jq -r '.resources.core.remaining // "?"' 2>/dev/null)
+          search=$(printf '%s' "$q" | jq -r '.resources.search.remaining // "?"' 2>/dev/null)
+          printf 'quota:    core %s, search %s remaining now\n' "$core" "$search"
+        fi
+      fi
+      ;;
+    clear)
+      rm -rf "$CACHE_DIR/entries"
+      mkdir -p "$CACHE_DIR/entries"
+      warn "cache cleared"
+      ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+# ----------------------------------------------------------------------- main
+
+main() {
+  case "${1:-}" in
+    ""|-h|--help|help|--version) usage; exit 0 ;;
+  esac
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --no-cache) NO_CACHE=1; shift ;;
+      --refresh) REFRESH=1; shift ;;
+      *) break ;;
+    esac
+  done
+
+  if [ "$NO_CACHE" = 1 ]; then exec_gh "$@"; fi
+
+  mkdir -p "$CACHE_DIR/entries"
+  chmod 700 "$CACHE_DIR" 2>/dev/null || true
+
+  case "${1:-}" in
+    api) shift; cmd_api "$@" ;;
+    sweep) shift; cmd_sweep "$@" ;;
+    cache) shift; cmd_cache "$@" ;;
+    stats) cmd_cache stats ;;
+    issue|pr|search|repo|release) cmd_gh "$@" ;;
+    *) exec_gh "$@" ;;
+  esac
+}
+
+main "$@"
