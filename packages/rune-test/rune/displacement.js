@@ -42,6 +42,7 @@ const FLAKE_COLORS = [[255, 200, 80], [150, 220, 100], [255, 130, 90], [240, 180
  * @property {(hz: number) => void} setRate
  * @property {(mode: "ripples" | "food") => void} setInteraction
  * @property {(w: number, h: number) => void} setSize
+ * @property {() => void} reset
  * @property {(nx: number, ny: number) => void} pointerDown
  * @property {(nx: number, ny: number) => void} pointerMove
  * @property {() => void} pointerUp
@@ -408,10 +409,26 @@ function makeStage(width, height) {
         words = new Uint32Array(frame.buffer);
     }
 
+    function reset() {
+        read.fill(0);
+        write.fill(0);
+        active = false;
+        accumulator = 0;
+        holding = false;
+        hold = 0;
+        foodDown = false;
+        flakes.length = 0;
+        fishT = 0;
+        fishX = TEX_W / 2;
+        fishY = TEX_H / 2;
+        fishAngle = 0;
+    }
+
     return {
         setRate,
         setInteraction,
         setSize,
+        reset,
 
         /** @param {number} dt @returns {boolean} */
         step(dt) {
